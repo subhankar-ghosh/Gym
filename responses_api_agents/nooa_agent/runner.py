@@ -33,6 +33,7 @@ from responses_api_agents.nooa_agent.gym_llm import (
     InvalidPolicyOutputError,
     PolicyCallBudgetExceeded,
     RolloutLLMState,
+    is_context_full_error,
 )
 from responses_api_agents.nooa_agent.observability import GymTraceHooks
 from responses_api_agents.nooa_agent.resource_tools import (
@@ -40,6 +41,7 @@ from responses_api_agents.nooa_agent.resource_tools import (
     create_agent_class_with_resource_methods,
     validate_agent_resource_method_bindings,
 )
+from responses_api_agents.nooa_agent.windows import WindowRecorder
 
 
 @dataclass(slots=True)
@@ -50,6 +52,7 @@ class NOOARunRequest:
     resource_cookies: dict[str, str] = field(default_factory=dict)
     task_id: str = "unknown"
     rollout_id: str = field(default_factory=lambda: uuid4().hex)
+    windows: WindowRecorder | None = None
 
 
 @dataclass(slots=True)
@@ -127,6 +130,7 @@ class EmbeddedNOOARunner:
             cookies=request.model_cookies,
             on_call=trace.on_model_call,
             sampling_overrides=sampling_overrides,
+            windows=request.windows,
         )
         dispatcher = ResourceToolDispatcher(
             server_client=self._server_client,
@@ -156,12 +160,13 @@ class EmbeddedNOOARunner:
             seen: set[int] = set()
             while cause is not None and id(cause) not in seen:
                 seen.add(id(cause))
-                if isinstance(cause, (PolicyCallBudgetExceeded, InvalidPolicyOutputError)):
-                    termination_reason = (
-                        "policy_budget_exceeded"
-                        if isinstance(cause, PolicyCallBudgetExceeded)
-                        else "invalid_policy_output"
-                    )
+                if isinstance(cause, PolicyCallBudgetExceeded):
+                    termination_reason = "policy_budget_exceeded"
+                elif isinstance(cause, InvalidPolicyOutputError):
+                    termination_reason = "invalid_policy_output"
+                elif is_context_full_error(cause):
+                    termination_reason = "context_full"
+                if termination_reason is not None:
                     termination_error = str(cause)
                     break
                 cause = cause.__cause__ or cause.__context__

@@ -1,0 +1,204 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Window cutting (ported reference cases) and the per-call window hook in GymResponsesLLM."""
+
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from nemo_gym.openai_utils import NeMoGymResponseFunctionToolCall
+from responses_api_agents.nooa_agent.gym_llm import GymResponsesLLM, RolloutLLMState
+from responses_api_agents.nooa_agent.tests.test_app import FakeHTTPResponse
+from responses_api_agents.nooa_agent.tests.test_gym_llm import model_response
+from responses_api_agents.nooa_agent.windows import (
+    CHEAT_PENALTY,
+    MAX_Q,
+    NO_CREDIT,
+    Grade,
+    WindowCutter,
+    WindowRecorder,
+    file_value,
+)
+
+
+def credit(q: float) -> Grade:
+    return Grade("credit", q)
+
+
+def run(turns: list[tuple[str | None, Grade | None]]) -> list:
+    """Each turn gives (file hash after the turn, grade if the file changed)."""
+    cutter, windows = WindowCutter(), []
+    for turn, (file_hash, grade) in enumerate(turns):
+        window = cutter.after_turn(turn, file_hash, lambda grade=grade: grade)
+        windows += [window] if window else []
+    last = cutter.finish(len(turns) - 1)
+    return windows + ([last] if last else [])
+
+
+def rounded(windows: list) -> list[float | None]:
+    return [None if window.reward is None else round(window.reward, 6) for window in windows]
+
+
+def test_file_values() -> None:
+    assert file_value(credit(0.6)) == 0.6
+    assert file_value(credit(3.0)) == 1.25
+    assert file_value(credit(0.05)) == NO_CREDIT
+    assert file_value(credit(float("nan"))) == NO_CREDIT
+    assert file_value(Grade("no_credit", reason="wrong ids")) == NO_CREDIT
+    assert file_value(Grade("infra_error")) is None
+
+
+def test_example_episode() -> None:
+    turns = [(None, None)] * 6 + [("a", credit(0.30))]
+    turns += [("a", None)] * 7 + [("b", credit(0.55))]
+    turns += [("b", None)] * 4 + [("c", Grade("no_credit", reason="wrong ids"))]
+    turns += [("c", None)] * 2 + [("d", credit(0.60))]
+    turns += [("d", None)] * 3
+    windows = run(turns)
+    assert [(w.first_turn, w.last_turn) for w in windows] == [(0, 6), (7, 14), (15, 19), (20, 22), (23, 25)]
+    assert rounded(windows) == [0.5, 0.25, -0.75, 0.8, 0.0]
+    assert sum(rounded(windows)) == pytest.approx(0.60 - NO_CREDIT)
+
+
+def test_no_file_and_deleted_file() -> None:
+    assert [(w.first_turn, w.last_turn, w.reward) for w in run([(None, None)] * 5)] == [(0, 4, 0.0)]
+    assert rounded(run([("a", credit(0.4)), (None, None)])) == [0.6, -0.6]
+
+
+def test_infra_error_masks_until_value_is_known() -> None:
+    turns = [("a", credit(0.4)), ("b", Grade("infra_error")), ("c", credit(0.7)), ("d", credit(0.9))]
+    assert rounded(run(turns)) == [0.6, None, None, 0.2]
+    assert rounded(run([("a", Grade("infra_error")), ("a", None)])) == [None, None]
+
+
+def test_cheat_attempt_penalizes_its_window_and_masks_later() -> None:
+    cutter = WindowCutter()
+    first = cutter.after_turn(0, "a", lambda: credit(0.4))
+    cutter.flag_cheat_attempt()
+    cheat = cutter.after_turn(1, "b", lambda: credit(1.0))
+    last = cutter.finish(2)
+    assert first.reward == pytest.approx(0.6)
+    assert (cheat.reward, cheat.cheat_attempt) == (CHEAT_PENALTY, True)
+    assert (last.reward, last.cheat_attempt) == (None, False)
+    assert CHEAT_PENALTY < NO_CREDIT - MAX_Q
+
+
+def test_change_on_last_turn_leaves_no_empty_window() -> None:
+    assert len(run([(None, None), ("a", credit(0.5))])) == 1
+
+
+class FakeResources:
+    """The resources server's submission routes over an in-memory file."""
+
+    def __init__(self, grades: dict[str, float] | None = None) -> None:
+        self.file: str | None = None
+        self.grades = grades or {}
+        self.pending: str | None = None  # written by the tools of the latest policy call
+        self.paths: list[str] = []
+        self.fail = False
+
+    def respond(self, url_path: str) -> FakeHTTPResponse:
+        self.paths.append(url_path)
+        if self.pending is not None:
+            self.file, self.pending = self.pending, None
+        if self.fail:
+            return FakeHTTPResponse({"error": "down"}, status=503)
+        if url_path == "/submission_hash":
+            return FakeHTTPResponse({"hash": self.file})
+        assert url_path == "/grade_submission"
+        q = self.grades[self.file]
+        return FakeHTTPResponse({"hash": self.file, "status": "credit", "q": q, "reason": ""})
+
+
+def llm_with_windows(resources: FakeResources, writes: dict[int, str]) -> tuple[GymResponsesLLM, WindowRecorder, list]:
+    """A policy whose call n's tools write ``writes[n]`` to the submission file."""
+    emitted: list = []
+    calls = 0
+
+    async def post(*, server_name: str, url_path: str, **_: Any) -> FakeHTTPResponse:
+        nonlocal calls
+        if server_name == "resources":
+            return resources.respond(url_path)
+        calls += 1
+        resources.pending = writes.get(calls)
+        output = NeMoGymResponseFunctionToolCall(
+            id=f"fc-{calls}", call_id=f"call-{calls}", name="execute_python", arguments="{}"
+        )
+        return FakeHTTPResponse(model_response(output, response_id=f"response-{calls}"))
+
+    client = MagicMock()
+    client.post = AsyncMock(side_effect=post)
+    recorder = WindowRecorder(
+        server_client=client, resources_server_name="resources", cookies={}, on_window=emitted.append
+    )
+    llm = GymResponsesLLM(
+        server_client=client,
+        model_server_name="policy",
+        model_url_path="/v1/responses",
+        state=RolloutLLMState(max_policy_calls=10),
+        cookies={},
+        windows=recorder,
+    )
+    return llm, recorder, emitted
+
+
+@pytest.mark.asyncio
+async def test_three_file_changes_give_three_windows_with_their_last_calls() -> None:
+    resources = FakeResources({"a": 0.30, "b": 0.55, "c": 0.60})
+    # The tools of calls 2, 4 and 6 write the file; call 6 is the last, so close() finds "c".
+    llm, recorder, emitted = llm_with_windows(resources, {2: "a", 4: "b", 6: "c"})
+    for _ in range(6):
+        await llm.acall([{"role": "user", "content": "solve"}])
+    closed = await recorder.close()
+
+    windows = emitted + closed
+    assert [(w.index, w.first_call_id, w.last_call_id) for w in windows] == [
+        (1, "response-1", "response-2"),
+        (2, "response-3", "response-4"),
+        (3, "response-5", "response-6"),
+    ]
+    assert rounded([w.window for w in windows]) == [0.5, 0.25, 0.05]
+    assert [w.window.value for w in windows] == [0.30, 0.55, 0.60]
+    # Grading is only asked for when the hash changed.
+    assert resources.paths.count("/grade_submission") == 3
+    assert resources.paths.count("/submission_hash") == 6
+
+
+@pytest.mark.asyncio
+async def test_unchanged_tail_closes_with_zero_reward() -> None:
+    resources = FakeResources({"a": 0.5})
+    llm, recorder, emitted = llm_with_windows(resources, {1: "a"})
+    for _ in range(3):
+        await llm.acall([{"role": "user", "content": "solve"}])
+    closed = await recorder.close()
+    assert [(w.first_call_id, w.last_call_id, w.window.reward) for w in emitted + closed] == [
+        ("response-1", "response-1", pytest.approx(0.7)),
+        ("response-2", "response-3", 0.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_resources_mask_the_window() -> None:
+    resources = FakeResources({"a": 0.5})
+    llm, recorder, emitted = llm_with_windows(resources, {1: "a"})
+    await llm.acall([{"role": "user", "content": "solve"}])
+    resources.fail = True
+    await llm.acall([{"role": "user", "content": "solve"}])
+    resources.fail = False
+    closed = await recorder.close()
+    assert [w.masked for w in emitted] == [True]
+    # The value after an infra error is unknown, so the next window is masked too.
+    assert [w.masked for w in closed] == [True]

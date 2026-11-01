@@ -86,6 +86,12 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     nooa: NOOAInvocationConfig
     max_policy_calls: int = Field(default=10, gt=0)
     run_timeout_secs: float = Field(default=2100, gt=0)
+    # Window-level RL: /run takes `episode_id` and `after` and returns the next closed
+    # window (see README). Needs the resources server routes /submission_hash and
+    # /grade_submission.
+    window_rl: bool = False
+    # Directory with one JSON file per window-RL episode; None keeps episodes in memory only.
+    episode_registry_dir: str | None = None
 
 
 def load_agent_class(path: str) -> type[Agent]:

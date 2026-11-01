@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -34,6 +35,7 @@ from nemo_gym.openai_utils import (
 )
 from nemo_gym.rollout_observability import ModelCallRef, ObservationGap
 from nemo_gym.server_utils import ServerClient, get_response_json, raise_for_status
+from responses_api_agents.nooa_agent.windows import WindowRecorder
 
 
 class PolicyCallBudgetExceeded(RuntimeError):
@@ -42,6 +44,19 @@ class PolicyCallBudgetExceeded(RuntimeError):
 
 class InvalidPolicyOutputError(ValueError):
     """A successful model request whose output does not satisfy the method contract."""
+
+
+# vLLM: "Prompt length of N ... fills or exceeds" and "maximum context length is N tokens".
+_CONTEXT_FULL_RE = re.compile(r"prompt length|fills or exceeds|context length", re.IGNORECASE)
+
+
+def is_context_full_error(error: BaseException) -> bool:
+    """A model-server 400 saying the prompt no longer fits the context window."""
+    return (
+        isinstance(error, aiohttp.ClientResponseError)
+        and error.status == 400
+        and _CONTEXT_FULL_RE.search(error.message or "") is not None
+    )
 
 
 @dataclass(slots=True)
@@ -218,6 +233,7 @@ class GymResponsesLLM(UnifiedLLM):
         model: str = "gym-policy",
         on_call: Callable[[GymModelCall], None] | None = None,
         sampling_overrides: dict[str, Any] | None = None,
+        windows: WindowRecorder | None = None,
     ) -> None:
         super().__init__(model=model)
         self._server_client = server_client
@@ -227,6 +243,7 @@ class GymResponsesLLM(UnifiedLLM):
         self._on_call = on_call
         self._sampling_overrides = dict(sampling_overrides or {})
         self._cookies = cookies
+        self._windows = windows
         self._calls = 0
         self._lock = asyncio.Lock()
 
@@ -260,6 +277,9 @@ class GymResponsesLLM(UnifiedLLM):
         output_model: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
+        if self._windows is not None:
+            # The previous turn's tools have run: close a window if they changed the file.
+            await self._windows.before_call()
         self._state.charge()
         self._calls += 1
 
@@ -318,6 +338,8 @@ class GymResponsesLLM(UnifiedLLM):
         raw = await get_response_json(http_response)
         response = NeMoGymResponse.model_validate(raw)
         call.response = response
+        if self._windows is not None:
+            self._windows.record_call(response)
         self._cookies.update({name: morsel.value for name, morsel in http_response.cookies.items()})
 
         function_calls = [item for item in response.output if isinstance(item, NeMoGymResponseFunctionToolCall)]

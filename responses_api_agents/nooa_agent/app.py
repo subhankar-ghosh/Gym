@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import uuid4
 
 import aiohttp
-from fastapi import Body, Request, Response
+from fastapi import Body, HTTPException, Request, Response
 from openai.types.responses.response_error import ResponseError
 from pydantic import ConfigDict, Field
 
@@ -38,7 +38,9 @@ from nemo_gym.rollout_collection import NG_FAILURE_CLASS_KEY, NG_TERMINAL_KEY
 from nemo_gym.rollout_correlation import maybe_rollout_id_from_run_body
 from nemo_gym.rollout_observability import AgentObservationBundle
 from nemo_gym.server_utils import get_response_json, raise_for_status
+from nemo_gym.token_id_capture.delivery import TERMINAL_RESPONSE_ID_KEY
 from responses_api_agents.nooa_agent.config import NOOAAgentConfig
+from responses_api_agents.nooa_agent.episode_registry import EpisodeRegistry
 from responses_api_agents.nooa_agent.observability import ensure_verifier_final_message, finalize_observation_gaps
 from responses_api_agents.nooa_agent.runner import (
     EmbeddedNOOARunner,
@@ -46,6 +48,7 @@ from responses_api_agents.nooa_agent.runner import (
     NOOARunRequest,
     NOOARunResult,
 )
+from responses_api_agents.nooa_agent.windows import ClosedWindow, WindowRecorder
 
 
 NOOA_TERMINATION_REASON_KEY = "nooa_termination_reason"
@@ -60,6 +63,20 @@ class _RunContext:
     task_id: str
     rollout_id: str
     result: NOOARunResult | None = None
+    windows: WindowRecorder | None = None
+
+
+@dataclass(slots=True)
+class _Episode:
+    """A window-RL episode: ``state`` is what the registry persists."""
+
+    state: dict[str, Any]
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task | None = None
+
+    def notify(self) -> None:
+        changed, self.changed = self.changed, asyncio.Event()
+        changed.set()
 
 
 _RUN_CONTEXT: ContextVar[_RunContext | None] = ContextVar("nooa_agent_run_context", default=None)
@@ -100,6 +117,49 @@ def _evidence(result: NOOARunResult, observations: AgentObservationBundle) -> di
             mode="json"
         )
     return fields
+
+
+def _placeholder_response() -> NeMoGymResponse:
+    return NeMoGymResponse(
+        id="nooa_agent_failure",
+        created_at=0.0,
+        model="nooa",
+        object="response",
+        output=[
+            {
+                "id": "nooa_failure_message",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "", "annotations": []}],
+            }
+        ],
+        parallel_tool_calls=False,
+        tool_choice="none",
+        tools=[],
+    )
+
+
+def _end_marker_window(record: dict[str, Any], index: int) -> dict[str, Any]:
+    """A masked final window with no policy calls; it only tells the caller the episode ended."""
+    return record | {
+        "response": _placeholder_response().model_dump(mode="json"),
+        "reward": 0.0,
+        TERMINAL_RESPONSE_ID_KEY: None,
+        "ng_window": {
+            "index": index,
+            "first_call_id": None,
+            "last_call_id": None,
+            "first_turn": None,
+            "last_turn": None,
+            "value": None,
+            "reward": None,
+            "masked": True,
+            "cheat": False,
+            "final": True,
+            "segment": 0,
+        },
+    }
 
 
 def _is_transient_infrastructure_error(error: BaseException) -> bool:
@@ -160,9 +220,15 @@ class NOOAAgent(SimpleResponsesAPIAgent):
 
     config: NOOAAgentConfig
     runner: Any = None
+    registry: Any = None
+    episodes: dict[str, Any] = Field(default_factory=dict)
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def model_post_init(self, context: Any) -> None:
+        self.registry = EpisodeRegistry(self.config.episode_registry_dir)
+        for state in self.registry.load_all():
+            if not state["done"]:
+                self._close_interrupted(state)
         self.runner = EmbeddedNOOARunner(
             invocation=self.config.nooa,
             server_client=self.server_client,
@@ -235,6 +301,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                     resource_cookies=run_context.resource_cookies,
                     task_id=run_context.task_id,
                     rollout_id=run_context.rollout_id,
+                    windows=run_context.windows,
                 )
             )
         if is_run_request:
@@ -252,6 +319,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         response: Response,
         body: NOOAAgentRunRequest,
     ) -> NOOAAgentVerifyResponse:
+        if self.config.window_rl:
+            return await self._poll_window(request, body)
         record = body.model_dump()
         try:
             result = await self._execute_rollout(request, body, record)
@@ -287,36 +356,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         record: dict[str, Any],
     ) -> NOOAAgentVerifyResponse:
         resource_cookies = dict(request.cookies)
-        seed = await self.server_client.post(
-            server_name=self.config.resources_server.name,
-            url_path="/seed_session",
-            json=record,
-            cookies=resource_cookies,
-        )
-        await raise_for_status(seed)
-        _merge_cookies(resource_cookies, seed)
-
-        run_context = _RunContext(
-            model_url_path=self.url_path_for_run("/v1/responses", body),
-            model_cookies=dict(request.cookies),
-            resource_cookies=resource_cookies,
-            **_identity(body),
-        )
-        token = _RUN_CONTEXT.set(run_context)
-        try:
-            try:
-                async with asyncio.timeout(self.config.run_timeout_secs) as episode_timeout:
-                    await self.responses(request, Response(), body.responses_create_params)
-                    if run_context.result is None:
-                        raise RuntimeError("NOOA responses execution completed without a run result")
-                    run_result = run_context.result
-            except TimeoutError as error:
-                if not episode_timeout.expired():
-                    raise
-                raise _EpisodeTimeoutExceeded(getattr(error.__cause__, "nooa_result", None)) from error
-        finally:
-            _RUN_CONTEXT.reset(token)
-
+        run_result = await self._seed_and_run(request, dict(request.cookies), resource_cookies, body, record)
         try:
             projected, observations = self._finalize_run_result(run_result)
             response_json = projected.model_dump(mode="json")
@@ -349,6 +389,163 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         except Exception as error:
             raise NOOARunFailure(error, run_result) from error
 
+    async def _seed_and_run(
+        self,
+        request: Request,
+        model_cookies: dict[str, str],
+        resource_cookies: dict[str, str],
+        body: NOOAAgentRunRequest,
+        record: dict[str, Any],
+        windows: WindowRecorder | None = None,
+    ) -> NOOARunResult:
+        """Seed the resources session (updating ``resource_cookies``) and run the episode."""
+        seed = await self.server_client.post(
+            server_name=self.config.resources_server.name,
+            url_path="/seed_session",
+            json=record,
+            cookies=resource_cookies,
+        )
+        await raise_for_status(seed)
+        _merge_cookies(resource_cookies, seed)
+
+        run_context = _RunContext(
+            model_url_path=self.url_path_for_run("/v1/responses", body),
+            model_cookies=model_cookies,
+            resource_cookies=resource_cookies,
+            windows=windows,
+            **_identity(body),
+        )
+        token = _RUN_CONTEXT.set(run_context)
+        try:
+            try:
+                async with asyncio.timeout(self.config.run_timeout_secs) as episode_timeout:
+                    await self.responses(request, Response(), body.responses_create_params)
+                    if run_context.result is None:
+                        raise RuntimeError("NOOA responses execution completed without a run result")
+                    return run_context.result
+            except TimeoutError as error:
+                if not episode_timeout.expired():
+                    raise
+                raise _EpisodeTimeoutExceeded(getattr(error.__cause__, "nooa_result", None)) from error
+        finally:
+            _RUN_CONTEXT.reset(token)
+
+    # ---- window-level RL (config.window_rl) ----
+
+    async def _poll_window(self, request: Request, body: NOOAAgentRunRequest) -> NOOAAgentVerifyResponse:
+        """Long-poll: return window ``after + 1`` of the episode, starting the episode if new.
+
+        Asking again with the same ``after`` returns the same window, so a lost response is
+        recovered by re-polling.
+        """
+        extra = body.model_extra or {}
+        episode_id = extra.get("episode_id")
+        if not episode_id:
+            raise HTTPException(status_code=400, detail="window_rl /run needs an episode_id")
+        after = int(extra.get("after", 0))
+        episode = self._episode(str(episode_id), request, body)
+        windows = episode.state["windows"]
+        while len(windows) <= after and not episode.state["done"]:
+            await episode.changed.wait()
+        if after >= len(windows):
+            raise HTTPException(
+                status_code=404,
+                detail=f"episode {episode_id} ended with {len(windows)} windows; none after {after}",
+            )
+        if windows[after]["ng_window"]["final"] and self.config.episode_registry_dir:
+            # Finished episodes are re-read from the registry if this response is lost.
+            self.episodes.pop(episode_id, None)
+        return NOOAAgentVerifyResponse.model_validate(windows[after])
+
+    def _episode(self, episode_id: str, request: Request, body: NOOAAgentRunRequest) -> _Episode:
+        if (episode := self.episodes.get(episode_id)) is not None:
+            return episode
+        if (state := self.registry.load(episode_id)) is not None:
+            episode = _Episode(state)
+        else:
+            record = body.model_dump(mode="json")
+            record.pop("after", None)
+            episode = _Episode({"episode_id": episode_id, "record": record, "windows": [], "done": False})
+            self.registry.save(episode.state)
+            episode.task = asyncio.create_task(self._run_window_episode(episode, request, body))
+        self.episodes[episode_id] = episode
+        return episode
+
+    def _close_interrupted(self, state: dict[str, Any]) -> None:
+        """An episode the previous server process did not finish: end it with a masked window."""
+        state["windows"].append(
+            _end_marker_window(state["record"], len(state["windows"]) + 1)
+            | {NOOA_TERMINATION_REASON_KEY: "agent_restarted", NOOA_TERMINATION_ERROR_KEY: None}
+        )
+        state["done"] = True
+        self.registry.save(state)
+
+    async def _run_window_episode(self, episode: _Episode, request: Request, body: NOOAAgentRunRequest) -> None:
+        state = episode.state
+        record = state["record"]
+        resource_cookies = dict(request.cookies)
+
+        def emit(window: ClosedWindow, extra: dict[str, Any] | None = None) -> None:
+            state["windows"].append(self._window_result(record, recorder, window) | (extra or {}))
+            state["cutter"] = vars(recorder.cutter).copy()
+            state["call_ids"] = recorder.call_ids
+            self.registry.save(state)
+            episode.notify()
+
+        recorder = WindowRecorder(
+            server_client=self.server_client,
+            resources_server_name=self.config.resources_server.name,
+            cookies=resource_cookies,
+            on_window=emit,
+        )
+        run_result: NOOARunResult | None = None
+        error: str | None = None
+        transient = False
+        try:
+            run_result = await self._seed_and_run(
+                request, dict(request.cookies), resource_cookies, body, record, recorder
+            )
+            reason, error = run_result.termination_reason, run_result.termination_error
+        except _EpisodeTimeoutExceeded as timeout:
+            # keep_reward: the episode budget ran out; the file is graded below like any end.
+            run_result, reason = timeout.result, "run_timeout"
+            error = f"NOOA episode exceeded run_timeout_secs={self.config.run_timeout_secs}s"
+        except Exception as failure:  # noqa: BLE001 -- the episode ends; its file is still graded
+            run_result = failure.result if isinstance(failure, NOOARunFailure) else None
+            transient = _is_transient_infrastructure_error(failure)
+            reason = "infra_error" if transient else "agent_error"
+            error = f"{type(failure).__name__}: {failure}"
+
+        closed = await recorder.close()
+        final: dict[str, Any] = {NOOA_TERMINATION_REASON_KEY: reason, NOOA_TERMINATION_ERROR_KEY: error}
+        if run_result is not None:
+            observations = finalize_observation_gaps(
+                run_result.episode.observations, termination_reason=reason, termination_error=error
+            )
+            final.update(_evidence(run_result, observations))
+        state["done"] = True
+        if not closed:
+            state["windows"].append(_end_marker_window(record, len(recorder.windows) + 1) | final)
+            self.registry.save(state)
+            episode.notify()
+            return
+        closed[-1].final = True
+        for window in closed:
+            if transient:
+                # Not the policy's fault: the cut-short tail gets no reward.
+                window.window = replace(window.window, reward=None)
+            emit(window, final if window.final else None)
+
+    @staticmethod
+    def _window_result(record: dict[str, Any], recorder: WindowRecorder, window: ClosedWindow) -> dict[str, Any]:
+        response = recorder.responses[window.window.last_turn]
+        return record | {
+            "response": response.model_dump(mode="json"),
+            "reward": 0.0 if window.masked else window.window.reward,
+            TERMINAL_RESPONSE_ID_KEY: window.last_call_id,
+            "ng_window": window.to_json(),
+        }
+
     def _failure_response(
         self,
         record: dict[str, Any],
@@ -358,24 +555,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         terminal: bool = False,
         partial: NOOARunResult | None = None,
     ) -> NOOAAgentVerifyResponse:
-        response = NeMoGymResponse(
-            id="nooa_agent_failure",
-            created_at=0.0,
-            model="nooa",
-            object="response",
-            output=[
-                {
-                    "id": "nooa_failure_message",
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [{"type": "output_text", "text": "", "annotations": []}],
-                }
-            ],
-            parallel_tool_calls=False,
-            tool_choice="none",
-            tools=[],
-        )
+        response = _placeholder_response()
         routing: dict[str, Any] = {
             NG_FAILURE_CLASS_KEY: failure_class,
             "error": error,
