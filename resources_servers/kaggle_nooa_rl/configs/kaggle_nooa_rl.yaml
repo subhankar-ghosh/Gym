@@ -1,0 +1,12 @@
+kaggle_nooa_rl:
+  resources_servers:
+    kaggle_nooa_rl:
+      entrypoint: app.py
+      domain: agent
+      verified: false
+      description: >-
+        Kaggle tasks for window-level NOOA RL. Hashes and grades the session's
+        submission.csv outside the sandbox (routes /submission_hash, /grade_submission).
+      value: Window rewards for NOOA RL on Kaggle tasks
+      workspace_root: ???
+      private_root: ???

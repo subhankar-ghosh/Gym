@@ -1,0 +1,4 @@
+-e nemo-gym[dev] @ ../../
+numpy
+pandas
+scikit-learn

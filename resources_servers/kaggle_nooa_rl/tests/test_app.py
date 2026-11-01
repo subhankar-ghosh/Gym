@@ -1,0 +1,122 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+import json
+from http.cookiejar import CookieJar
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from nemo_gym.server_utils import ServerClient
+from resources_servers.kaggle_nooa_rl.app import KaggleNOOARLConfig, KaggleNOOARLResourcesServer
+from resources_servers.kaggle_nooa_rl.grade import Grade, grade
+
+
+IDS = [f"r{i}" for i in range(100)]
+TRUTH = ["1" if i % 4 else "0" for i in range(100)]  # 75% ones
+
+
+class StatelessCookieJar(CookieJar):
+    def extract_cookies(self, response: object, request: object) -> None:
+        pass
+
+
+def write_csv(path: Path, labels: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("id,y\n" + "".join(f"{i},{y}\n" for i, y in zip(IDS, labels)))
+
+
+@pytest.fixture
+def private_root(tmp_path: Path) -> Path:
+    task = tmp_path / "private" / "task-1"
+    write_csv(task / "answers.csv", TRUTH)
+    (task / "meta.json").write_text(
+        json.dumps({"id_column": "id", "targets": ["y"], "metric": "accuracy", "is_max": True})
+    )
+    # Trivial: all ones (0.75). Reference: 0.95.
+    (task / "anchors.json").write_text(json.dumps({"z_triv": 0.75, "z_ref": 0.95}))
+    return tmp_path / "private"
+
+
+def make_client(tmp_path: Path, private_root: Path) -> TestClient:
+    config = KaggleNOOARLConfig(
+        host="0.0.0.0",
+        port=8080,
+        entrypoint="",
+        name="",
+        workspace_root=str(tmp_path / "workspaces"),
+        private_root=str(private_root),
+    )
+    server = KaggleNOOARLResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return TestClient(server.setup_webserver(), cookies=StatelessCookieJar())
+
+
+def test_grade_q_is_relative_to_anchors(tmp_path: Path, private_root: Path) -> None:
+    submission = tmp_path / "sub.csv"
+    labels = list(TRUTH)
+    labels[:10] = ["1" if y == "0" else "0" for y in labels[:10]]  # 90% accuracy
+    write_csv(submission, labels)
+    result = grade(submission, private_root / "task-1")
+    assert result.status == "credit"
+    assert result.q == pytest.approx((0.90 - 0.75) / (0.95 - 0.75))
+    assert grade(tmp_path / "missing.csv", private_root / "task-1") == Grade("no_credit", reason="no submission file")
+    assert grade(submission, tmp_path / "no-task").status == "infra_error"
+
+
+def test_hash_changes_with_the_file_and_grade_scores_a_copy(tmp_path: Path, private_root: Path) -> None:
+    client = make_client(tmp_path, private_root)
+    seeded = client.post("/seed_session", json={"task_id": "task-1"})
+    cookies = seeded.cookies
+    assert client.post("/submission_hash", cookies=cookies).json() == {"hash": None}
+    no_file = client.post("/grade_submission", cookies=cookies).json()
+    assert (no_file["hash"], no_file["status"]) == (None, "no_credit")
+
+    workspaces = list((tmp_path / "workspaces").iterdir())
+    assert len(workspaces) == 1
+    submission = workspaces[0] / "submission" / "submission.csv"
+    write_csv(submission, TRUTH)
+    first = client.post("/submission_hash", cookies=cookies).json()["hash"]
+    graded = client.post("/grade_submission", cookies=cookies).json()
+    assert graded == {"hash": first, "status": "credit", "q": pytest.approx(1.25), "reason": ""}
+
+    write_csv(submission, ["1"] * 100)
+    second = client.post("/submission_hash", cookies=cookies).json()["hash"]
+    assert second not in (None, first)
+    assert client.post("/grade_submission", cookies=cookies).json()["status"] == "no_credit"  # constant
+
+    verified = client.post(
+        "/verify",
+        cookies=cookies,
+        json={
+            "responses_create_params": {"input": "task"},
+            "response": {
+                "id": "r",
+                "created_at": 0,
+                "model": "m",
+                "object": "response",
+                "output": [],
+                "parallel_tool_calls": False,
+                "tool_choice": "none",
+                "tools": [],
+            },
+        },
+    ).json()
+    assert verified["reward"] == pytest.approx(-0.2)
+
+
+def test_grade_without_seed_is_an_infra_error(tmp_path: Path, private_root: Path) -> None:
+    client = make_client(tmp_path, private_root)
+    assert client.post("/grade_submission").json()["status"] == "infra_error"
