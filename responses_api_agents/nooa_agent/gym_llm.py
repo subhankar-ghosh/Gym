@@ -19,6 +19,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -267,7 +268,7 @@ class GymResponsesLLM(UnifiedLLM):
         output_model: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        async with self._lock:
+        async with self._lock, self._windows.calling() if self._windows is not None else nullcontext():
             return await self._acall(messages, tools, output_model, **kwargs)
 
     async def _acall(

@@ -286,12 +286,9 @@ async def test_crashed_episode_task_ends_with_a_masked_window_instead_of_hanging
     agent = window_agent("BudgetAgent", resources, {}, episode_registry_dir=str(tmp_path / "episodes"))
     agent.runner = CrashingRunner(resources)
     save = agent.registry.save
-    writes = 0
 
     def failing_save(state: dict) -> None:
-        nonlocal writes
-        writes += 1
-        if writes > 2:  # episode start and window 1 persist; later writes fail
+        if len(state["windows"]) > 1:  # the start, each turn and window 1 persist
             raise OSError("disk full")
         save(state)
 

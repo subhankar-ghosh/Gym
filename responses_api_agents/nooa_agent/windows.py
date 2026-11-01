@@ -23,9 +23,12 @@ reference ``window_reward.py``; keep them in sync. A turn here is one policy cal
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
-from collections.abc import Callable
+import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from nemo_gym.openai_utils import NeMoGymResponse
@@ -147,7 +150,13 @@ class WindowRecorder:
     ``record_call()`` with each policy response, and ``close()`` when the episode ends.
     A window is handed to ``on_window`` only once the next policy call succeeded, so the
     episode's last window always comes from ``close()`` and can be marked final.
+    ``on_turn`` runs after every recorded call (the agent persists the cutter there).
     Scores stay on this trusted side: nothing here is shown to the policy.
+
+    ``suspend()``/``resume()`` bracket a trainer checkpoint: policy calls run inside
+    ``calling()``, so a suspend waits for the in-flight call and holds the next one.
+    ``resume()`` masks the open window and re-grades the file, so the next window's
+    reward starts from the file as it is after the pause.
     """
 
     def __init__(
@@ -157,15 +166,25 @@ class WindowRecorder:
         resources_server_name: str,
         cookies: dict[str, str],
         on_window: Callable[[ClosedWindow], None] | None = None,
+        on_turn: Callable[[], None] | None = None,
     ) -> None:
         self._server_client = server_client
         self._resources_server_name = resources_server_name
         self._cookies = cookies
         self._on_window = on_window
+        self._on_turn = on_turn
         self.cutter = WindowCutter()
         self.responses: list[NeMoGymResponse] = []
         self.windows: list[ClosedWindow] = []
-        self._held: ClosedWindow | None = None
+        self._held: list[ClosedWindow] = []
+        # Suspend/resume: calls wait on _resumed; _idle is set between calls.
+        self._resumed = asyncio.Event()
+        self._resumed.set()
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._suspended_at: float | None = None
+        # The episode's asyncio.timeout, pushed back by the time spent suspended.
+        self.episode_timeout: asyncio.Timeout | None = None
 
     @property
     def call_ids(self) -> list[str]:
@@ -173,19 +192,62 @@ class WindowRecorder:
 
     def record_call(self, response: NeMoGymResponse) -> None:
         self.responses.append(response)
-        if self._held is not None and self._on_window is not None:
-            self._on_window(self._held)
-        self._held = None
+        held, self._held = self._held, []
+        if self._on_window is not None:
+            for window in held:
+                self._on_window(window)
+        if self._on_turn is not None:
+            self._on_turn()
 
     async def before_call(self) -> None:
         if self.responses and (window := await self._check(len(self.responses) - 1)) is not None:
-            self._held = window
+            self._held.append(window)
+
+    @asynccontextmanager
+    async def calling(self) -> AsyncIterator[None]:
+        """Wrap one policy call: wait while suspended, and count as in flight."""
+        await self._resumed.wait()
+        self._idle.clear()
+        try:
+            yield
+        finally:
+            self._idle.set()
+
+    @property
+    def suspended(self) -> bool:
+        return self._suspended_at is not None
+
+    async def suspend(self) -> None:
+        """Hold the next policy call; return once the in-flight one (if any) finished."""
+        if self._suspended_at is None:
+            self._suspended_at = time.monotonic()
+            self._resumed.clear()
+        await self._idle.wait()
+
+    async def resume(self) -> None:
+        """Mask the open window, re-grade the file, and let policy calls run again."""
+        if self._suspended_at is None:
+            return
+        paused, self._suspended_at = time.monotonic() - self._suspended_at, None
+        file_hash, grade = await self._observe(regrade=True)
+        value = NO_CREDIT if file_hash is None else (None if grade is None else file_value(grade))
+        cutter = self.cutter
+        last_turn = len(self.responses) - 1
+        if last_turn >= cutter.first_turn:
+            # The open window spans the pause: no reward, and the next window's
+            # reward is measured from the re-graded file.
+            self._held.append(self._add(cutter._close(last_turn, value, None)))
+        else:
+            cutter.value = value
+        cutter.file_hash = file_hash
+        if self.episode_timeout is not None and (when := self.episode_timeout.when()) is not None:
+            self.episode_timeout.reschedule(when + paused)
+        self._resumed.set()
 
     async def close(self) -> list[ClosedWindow]:
         """Grade the current file and close the open window(s); the caller emits them."""
         last_turn = len(self.responses) - 1
-        closed = [] if self._held is None else [self._held]
-        self._held = None
+        closed, self._held = self._held, []
         if last_turn >= 0 and (window := await self._check(last_turn)) is not None:
             closed.append(window)
         if (tail := self.cutter.finish(last_turn)) is not None:
@@ -218,14 +280,15 @@ class WindowRecorder:
         await raise_for_status(response)
         return await get_response_json(response)
 
-    async def _observe(self) -> tuple[str | None, Grade | None]:
+    async def _observe(self, regrade: bool = False) -> tuple[str | None, Grade | None]:
         """Current file hash, plus its grade when it differs from the last window's file.
 
         ``WindowCutter.after_turn`` only reads the grade when the hash changed to a file.
+        ``regrade`` grades any existing file, changed or not.
         """
         try:
             file_hash = (await self._post("/submission_hash"))["hash"]
-            if file_hash is None or file_hash == self.cutter.file_hash:
+            if file_hash is None or (file_hash == self.cutter.file_hash and not regrade):
                 return file_hash, None
             graded = await self._post("/grade_submission")
             # The graded copy's hash wins: the file may have changed after /submission_hash.

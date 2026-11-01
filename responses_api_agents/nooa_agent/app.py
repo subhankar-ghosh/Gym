@@ -23,7 +23,7 @@ from typing import Any
 from uuid import uuid4
 
 import aiohttp
-from fastapi import Body, HTTPException, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from openai.types.responses.response_error import ResponseError
 from pydantic import ConfigDict, Field
 
@@ -75,6 +75,7 @@ class _Episode:
     state: dict[str, Any]
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
+    recorder: WindowRecorder | None = None
 
     def notify(self) -> None:
         changed, self.changed = self.changed, asyncio.Event()
@@ -421,6 +422,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         try:
             try:
                 async with asyncio.timeout(self.config.run_timeout_secs) as episode_timeout:
+                    if windows is not None:
+                        windows.episode_timeout = episode_timeout
                     await self.responses(request, Response(), body.responses_create_params)
                     if run_context.result is None:
                         raise RuntimeError("NOOA responses execution completed without a run result")
@@ -433,6 +436,36 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             _RUN_CONTEXT.reset(token)
 
     # ---- window-level RL (config.window_rl) ----
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+        app.post("/suspend_all")(self.suspend_all)
+        app.post("/resume_all")(self.resume_all)
+        return app
+
+    def _live_recorders(self) -> list[tuple[str, WindowRecorder]]:
+        return [
+            (episode_id, episode.recorder)
+            for episode_id, episode in self.episodes.items()
+            if episode.recorder is not None and not episode.state["done"]
+        ]
+
+    async def suspend_all(self) -> dict[str, list[str]]:
+        """Before a trainer checkpoint: pause every running episode at its next policy call.
+
+        Returns once each episode's in-flight policy call finished, so everything it
+        generated is staged. Tools already running keep running; ``resume_all``
+        re-grades the file and masks the window that spans the pause.
+        """
+        live = self._live_recorders()
+        await asyncio.gather(*(recorder.suspend() for _, recorder in live))
+        return {"suspended": [episode_id for episode_id, _ in live]}
+
+    async def resume_all(self) -> dict[str, list[str]]:
+        """After a trainer checkpoint: mask each open window, re-grade, and continue."""
+        live = [(episode_id, recorder) for episode_id, recorder in self._live_recorders() if recorder.suspended]
+        await asyncio.gather(*(recorder.resume() for _, recorder in live))
+        return {"resumed": [episode_id for episode_id, _ in live]}
 
     async def _poll_window(self, request: Request, body: NOOAAgentRunRequest) -> NOOAAgentVerifyResponse:
         """Long-poll: return window ``after + 1`` of the episode, starting the episode if new.
@@ -464,6 +497,10 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             return episode
         if (state := self.registry.load(episode_id)) is not None:
             episode = _Episode(state)
+        elif int((body.model_extra or {}).get("after", 0)) > 0:
+            # The caller already took windows of this episode, but this server no
+            # longer has it (restarted without a registry): it cannot continue.
+            raise HTTPException(status_code=404, detail=f"episode {episode_id} is unknown to this server")
         else:
             record = body.model_dump(mode="json")
             record.pop("after", None)
@@ -474,7 +511,12 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         return episode
 
     def _close_interrupted(self, state: dict[str, Any]) -> None:
-        """An episode the previous server process did not finish: end it with a masked window."""
+        """An episode the previous server process did not finish: end it with a masked window.
+
+        Not resumed: the embedded NOOA run (CodeAct session, its message history and
+        Python namespace) lives only in that process's running coroutine, and NOOA's
+        agent snapshots do not capture an in-flight strategy call.
+        """
         state["windows"].append(
             _end_marker_window(state["record"], len(state["windows"]) + 1)
             | {NOOA_TERMINATION_REASON_KEY: "agent_restarted", NOOA_TERMINATION_ERROR_KEY: None}
@@ -516,12 +558,20 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             self.registry.save(state)
             episode.notify()
 
+        def save_turn() -> None:
+            # After every policy call, so a restart sees the cutter as it was.
+            state["cutter"] = vars(recorder.cutter).copy()
+            state["call_ids"] = recorder.call_ids
+            self.registry.save(state)
+
         recorder = WindowRecorder(
             server_client=self.server_client,
             resources_server_name=self.config.resources_server.name,
             cookies=resource_cookies,
             on_window=emit,
+            on_turn=save_turn,
         )
+        episode.recorder = recorder
         run_result: NOOARunResult | None = None
         error: str | None = None
         transient = False
