@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -53,6 +54,7 @@ from responses_api_agents.nooa_agent.windows import ClosedWindow, WindowRecorder
 
 NOOA_TERMINATION_REASON_KEY = "nooa_termination_reason"
 NOOA_TERMINATION_ERROR_KEY = "nooa_termination_error"
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -481,6 +483,28 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         self.registry.save(state)
 
     async def _run_window_episode(self, episode: _Episode, request: Request, body: NOOAAgentRunRequest) -> None:
+        """Run the episode; if this task itself crashes, end it with a masked window so polls never hang."""
+        try:
+            await self._window_episode_body(episode, request, body)
+        except Exception as error:  # noqa: BLE001 -- any bug here would otherwise hang every poller
+            LOGGER.exception("window episode %s crashed", episode.state["episode_id"])
+            state = episode.state
+            if not (state["windows"] and state["windows"][-1]["ng_window"]["final"]):
+                state["windows"].append(
+                    _end_marker_window(state["record"], len(state["windows"]) + 1)
+                    | {
+                        NOOA_TERMINATION_REASON_KEY: "episode_crashed",
+                        NOOA_TERMINATION_ERROR_KEY: f"{type(error).__name__}: {error}",
+                    }
+                )
+            state["done"] = True
+            try:
+                self.registry.save(state)
+            except Exception:  # noqa: BLE001 -- pollers are still answered from memory
+                LOGGER.exception("could not persist crashed episode %s", state["episode_id"])
+            episode.notify()
+
+    async def _window_episode_body(self, episode: _Episode, request: Request, body: NOOAAgentRunRequest) -> None:
         state = episode.state
         record = state["record"]
         resource_cookies = dict(request.cookies)

@@ -17,6 +17,7 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -26,7 +27,7 @@ from fastapi import HTTPException, Response
 from nemo_gym.openai_utils import NeMoGymResponse, NeMoGymResponseFunctionToolCall
 from nemo_gym.rollout_collection import NG_FAILURE_CLASS_KEY
 from responses_api_agents.nooa_agent.app import NOOA_TERMINATION_REASON_KEY, NOOAAgent
-from responses_api_agents.nooa_agent.runner import NOOARunRequest, NOOARunResult
+from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
 from responses_api_agents.nooa_agent.tests.test_app import (
     FakeHTTPResponse,
     body,
@@ -261,4 +262,48 @@ async def test_restart_ends_an_unfinished_episode_with_a_masked_window(tmp_path:
     assert end.model_extra["ng_window"]["final"] is True
     assert end.model_extra["ng_window"]["masked"] is True
     assert end.model_extra[NOOA_TERMINATION_REASON_KEY] == "agent_restarted"
+    assert NG_FAILURE_CLASS_KEY not in end.model_extra
+
+
+class CrashingRunner:
+    """Closes window 1, then fails with a partial result that breaks the episode task itself."""
+
+    def __init__(self, resources: FakeResources) -> None:
+        self.resources = resources
+
+    async def run(self, run_request: NOOARunRequest) -> NOOARunResult:
+        recorder = run_request.windows
+        for call in (1, 2):
+            await recorder.before_call()
+            recorder.record_call(NeMoGymResponse.model_validate(model_response(response_id=f"response-{call}")))
+            self.resources.file = "a"
+        raise NOOARunFailure(RuntimeError("agent failed"), SimpleNamespace())
+
+
+@pytest.mark.asyncio
+async def test_crashed_episode_task_ends_with_a_masked_window_instead_of_hanging(tmp_path: Path) -> None:
+    resources = FakeResources({"a": 0.5})
+    agent = window_agent("BudgetAgent", resources, {}, episode_registry_dir=str(tmp_path / "episodes"))
+    agent.runner = CrashingRunner(resources)
+    save = agent.registry.save
+    writes = 0
+
+    def failing_save(state: dict) -> None:
+        nonlocal writes
+        writes += 1
+        if writes > 2:  # episode start and window 1 persist; later writes fail
+            raise OSError("disk full")
+        save(state)
+
+    agent.registry.save = failing_save
+
+    first, end = await asyncio.wait_for(
+        asyncio.gather(poll(agent, "crash-episode", 0), poll(agent, "crash-episode", 1)), 5
+    )
+
+    assert first.model_extra["ng_window"]["last_call_id"] == "response-1"
+    assert first.reward == pytest.approx(0.7)
+    window = end.model_extra["ng_window"]
+    assert (window["index"], window["final"], window["masked"]) == (2, True, True)
+    assert end.model_extra[NOOA_TERMINATION_REASON_KEY] == "episode_crashed"
     assert NG_FAILURE_CLASS_KEY not in end.model_extra
