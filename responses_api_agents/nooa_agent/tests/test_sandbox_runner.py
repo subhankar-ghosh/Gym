@@ -224,6 +224,7 @@ def test_isolated_command_and_environment(monkeypatch) -> None:
     assert env["NOOA_LLM_SOCKET"] == "/tmp/nooa-relay/x.sock" and env["NOOA_LANDLOCK"] == "1"
     assert (env["NOOA_STAGE_ROOT"], env["NOOA_DATA_ROOT"], env["DATA_DIR"]) == ("/stage", "/stage/t", "/stage/t")
     assert env["NOOA_HIDE_PATHS"] == "/private:/reg:/bank/private" and env["NOOA_SPLIT_QUEUE_DIR"] == "/q"
+    assert env["NOOA_SANDBOX_DIR"] == str(SANDBOX_DIR)  # the validator's helpers, from any path
     command = runner.command(seed)
     assert command[:4] == [
         str(SANDBOX_DIR / "isolate_episode.sh"),

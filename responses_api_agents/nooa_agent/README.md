@@ -95,7 +95,12 @@ worker process (`sandbox/worker.py`, the NOOA image's interpreter), started by `
   It checks the own run root (siblings hidden), the data dir and GPU queue as allowed, and denies the hide
   paths, the resources server's private bank (seed `hide_paths`), `/proc/1/{root,environ}` and the
   worker's own `/proc/<pid>/environ`.
-- `gpu_queue_dir` enables `self.gpu.run` (GPU worker queue). After each turn the worker saves a NOOA snapshot
+- The worker and its cells start in the episode workspace (relative paths such as `code/solution.py` work).
+  NOOA's prompt names `/home/validate_submission.sh`; in the sandbox that path runs this sandbox's validator
+  (bound over the image's script read-only), since the image's script needs a grading server.
+- `gpu_queue_dir` enables `self.gpu.run` (GPU worker queue). Before the sandbox starts, `isolate_episode.sh`
+  writes the episode's data dir to `<queue>/data_dirs/<key>` (outside the sandbox's queue view), so the GPU
+  worker pool can show a gpu.run job only that dir. After each turn the worker saves a NOOA snapshot
   (`logs/nooa-agent-state.sqlite3`), `turns_completed` and the submission history.
 - The policy model server needs `chat_template_kwargs: {truncate_history_thinking: false}`.
 

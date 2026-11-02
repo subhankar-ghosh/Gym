@@ -151,6 +151,7 @@ class SandboxedNOOARunner:
             "HF_HUB_OFFLINE": "1",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             "NOOA_ISOLATE_PYTHON": config.python,
+            "NOOA_SANDBOX_DIR": str(SANDBOX_DIR),
         }
         if config.isolate:
             env["NOOA_LLM_SOCKET"] = socket_path

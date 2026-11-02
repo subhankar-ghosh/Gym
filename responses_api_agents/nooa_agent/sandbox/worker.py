@@ -599,6 +599,8 @@ def main() -> None:
     preflight_args = json.loads(own[own.index("--preflight-args") + 1]) if "--preflight-args" in own else None
     relay_timeout = float(own[own.index("--relay-timeout") + 1]) if "--relay-timeout" in own else 7200.0
     context_window = int(own[own.index("--context-window") + 1]) if "--context-window" in own else None
+    # NOOA's cells and shell start here, so relative paths (code/solution.py) land in the workspace.
+    os.chdir(working_dir)
     # Before any agent code exists: take the token off stdin, then protect this process.
     token = read_token()
     if "--harden" in own:

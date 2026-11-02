@@ -8,6 +8,12 @@
 # - NOOA_HIDE_PATHS (colon-separated): each existing dir is covered by an empty tmpfs;
 # - NOOA_LANDLOCK_RO (colon-separated): more read-only Landlock paths (an interpreter outside /opt);
 #   the image paths /workspace/{scripts,agents} and /home/instructions*.txt are not allowed.
+# - NOOA_VALIDATOR_ALIAS (default /home/validate_submission.sh, the path NOOA's prompt names): if
+#   it exists, this sandbox's validate_submission.sh is bound over it read-only (the image's
+#   script needs a grading server the sandbox cannot reach), and it is allowed read-only.
+# - with NOOA_SPLIT_QUEUE_DIR, the episode's data dir is written to <queue>/data_dirs/<key>
+#   before the sandbox starts; the sandbox sees only <queue>/tasks/<key>, so the GPU worker pool
+#   can trust it to show a gpu.run job only this episode's data.
 #
 # Give one worker-local task a private PID namespace.
 #
@@ -90,6 +96,11 @@ hide_other_runs() {
   mount --move "$stage/tmp" /tmp
   rm -rf "$stage"
   [[ -z "${HF_HOME:-}" || ! -d "$HF_HOME" ]] || mount -t tmpfs -o mode=755 nooa-hf "$HF_HOME"
+  local validator_alias="${NOOA_VALIDATOR_ALIAS:-/home/validate_submission.sh}"  # Gym
+  if [[ -f "$validator_alias" ]]; then
+    mount --bind "$here/validate_submission.sh" "$validator_alias"
+    mount -o remount,bind,ro "$validator_alias"
+  fi
   [[ "${TMPDIR:-}" != /tmp/* ]] || mkdir -p "$TMPDIR"
   mkdir -p /tmp/home
   cd "$cwd" 2>/dev/null || cd /
@@ -132,6 +143,11 @@ case "${NOOA_ISOLATE_STAGE:-}" in
       if [[ -n "${NOOA_SPLIT_QUEUE_DIR:-}" ]]; then
         queue="$(readlink -f "$NOOA_SPLIT_QUEUE_DIR")"
         mkdir -p "$queue/tasks/$(queue_key "$task")"
+        if [[ -n "${NOOA_DATA_ROOT:-}" ]]; then  # Gym: see the header
+          mkdir -p "$queue/data_dirs"
+          printf '%s\n' "$(readlink -f "$NOOA_DATA_ROOT")" >"$queue/data_dirs/.$(queue_key "$task").tmp"
+          mv -f "$queue/data_dirs/.$(queue_key "$task").tmp" "$queue/data_dirs/$(queue_key "$task")"
+        fi
         env_args+=(NOOA_SPLIT_QUEUE_DIR="$queue")
       fi
       ns_args+=(--mount)
@@ -158,8 +174,10 @@ case "${NOOA_ISOLATE_STAGE:-}" in
     landlock=()
     if [[ "${NOOA_LANDLOCK:-0}" == "1" ]]; then
       landlock=("$python_bin" -I "$here/landlock_exec.py" --rw /tmp --rw /dev)
+      validator_alias="${NOOA_VALIDATOR_ALIAS:-/home/validate_submission.sh}"
+      [[ -f "$validator_alias" ]] || validator_alias=""
       for path in /usr /lib /lib32 /lib64 /bin /sbin /etc /opt /proc /sys /run \
-                  "$here" "${NOOA_DATA_ROOT:-}"; do
+                  "$here" "${NOOA_DATA_ROOT:-}" "$validator_alias"; do
         [[ -z "$path" ]] || landlock+=(--ro "$path")
       done
       IFS=: read -r -a extra_ro <<<"${NOOA_LANDLOCK_RO:-}"  # Gym

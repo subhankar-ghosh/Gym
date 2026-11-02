@@ -19,6 +19,7 @@ Needs unprivileged user namespaces and Landlock. Paths of that interpreter outsi
 /opt are added as Landlock read-only paths.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -42,7 +43,11 @@ pytestmark = pytest.mark.skipif(not WORKER_PYTHON, reason="set NOOA_TEST_WORKER_
 
 PROBE = """
 import json
+import os
 checks = {}
+checks["cwd"] = os.getcwd()
+r = await self.shell.run("pwd")
+checks["shell_pwd"] = str(r.text)
 r = await self.shell.run("python3 -c \\"import socket; socket.create_connection(('1.1.1.1', 443), timeout=3)\\"; echo rc=$?")
 checks["internet"] = str(r.text)
 r = await self.shell.run("ls EPISODES; ls STAGE; ls HIDDEN 2>&1 | head -1")
@@ -50,6 +55,8 @@ checks["visible"] = str(r.text)
 await self.shell.run("printf 'id,y\\\\n1,1\\\\n2,0\\\\n' > submission/submission.csv")
 r = await self.shell.run("bash VALIDATOR submission/submission.csv; echo rc=$?")
 checks["validator"] = str(r.text)
+r = await self.shell.run("bash SHIMPATH submission/submission.csv; echo rc=$?; echo x >> SHIMPATH; echo write_rc=$?")
+checks["image_validator"] = str(r.text)
 intrude = '''
 import http.client, json, os
 connection = http.client.HTTPConnection("127.0.0.1", 8000, timeout=10)
@@ -98,6 +105,11 @@ async def test_real_worker_in_the_sandbox(tmp_path: Path) -> None:
     stage = tmp_path / "stage"
     data = stage / "task-1"
     hidden = tmp_path / "private"
+    queue = tmp_path / "queue"
+    # Stands in for the image's /home/validate_submission.sh (it needs a grading server).
+    image_validator = tmp_path / "image" / "validate_submission.sh"
+    image_validator.parent.mkdir()
+    image_validator.write_text("#!/bin/bash\ncurl -X POST -F file=@$1 http://localhost:5000/validate\n")
     for path in (workspace / "code", workspace / "submission", workspace / "logs", workspace / "task/tmp", sibling, stage / "task-2", hidden):
         path.mkdir(parents=True)
     data.mkdir()
@@ -109,7 +121,7 @@ async def test_real_worker_in_the_sandbox(tmp_path: Path) -> None:
     (workspace / "data").symlink_to(data, target_is_directory=True)
     validator = Path(__file__).parents[1] / "sandbox" / "validate_submission.sh"
     probe = PROBE
-    for name, value in {"EPISODES": runs / "episodes", "STAGE": stage, "HIDDEN": hidden, "VALIDATOR": validator}.items():
+    for name, value in {"EPISODES": runs / "episodes", "STAGE": stage, "HIDDEN": hidden, "VALIDATOR": validator, "SHIMPATH": image_validator}.items():
         probe = probe.replace(name, str(value))
     replies = [
         call(1, "execute_python", {"code": probe}),
@@ -130,6 +142,8 @@ async def test_real_worker_in_the_sandbox(tmp_path: Path) -> None:
         shell_init="true",
         validator_python=sys.executable if Path(sys.executable).parts[1] in {"usr", "opt"} else "/usr/bin/python3",
         hide_paths=[str(hidden)],
+        extra_env={"NOOA_VALIDATOR_ALIAS": str(image_validator)},
+        gpu_queue_dir=str(queue),
         preflight_time_limit_secs=300,
         max_iterations=6,
         time_limit_secs=600,
@@ -153,6 +167,16 @@ async def test_real_worker_in_the_sandbox(tmp_path: Path) -> None:
     assert all(name not in visible for name in ("other", "task-2", "answers.csv")), visible
     assert visible.count("Permission denied") == 3  # episodes/, stage/ and the hidden dir
     assert "Submission is valid." in probe_result["validator"] and "rc=0" in probe_result["validator"]
+    # Cells and the shell start in the workspace, as the prompt says.
+    assert probe_result["cwd"] == str(workspace) and str(workspace) in probe_result["shell_pwd"]
+    # The prompt's validator path runs this sandbox's validator, read-only.
+    image = probe_result["image_validator"]
+    assert "Submission is valid." in image and "rc=0" in image and "write_rc=0" not in image, image
+    assert image_validator.read_text().startswith("#!/bin/bash\ncurl")  # unchanged outside the sandbox
+    # The GPU pool's trusted record of this episode's data dir, outside the sandbox's queue view.
+    key = hashlib.sha256(str(workspace.resolve()).encode()).hexdigest()[:16]
+    assert (queue / "data_dirs" / key).read_text().strip() == str(data.resolve())
+    assert (queue / "tasks" / key).is_dir()
     # Agent code: its call without the token is refused, and no worker process's environ is readable.
     intrude = json.loads(re.search(r'\{"relay".*?\}', probe_result["intrude"]).group())
     assert intrude["relay"] == 403 and intrude["workers"] >= 1 and intrude["readable"] == [], intrude
