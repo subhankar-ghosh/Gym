@@ -68,7 +68,7 @@ class NOOASandboxConfig(BaseModel):
     cell_timeout_secs: float = Field(default=2400, gt=0)
     time_limit_secs: float = Field(default=12600, gt=0)
     validation_timeout_secs: float = Field(default=300, gt=0)
-    context_window: int = Field(default=131072, gt=0)
+    context_window: int = Field(default=131072, gt=0)  # = the policy server's max context (vLLM max_model_len)
     # Client-side limit per model call; a call with no reply is retried, then the episode
     # ends (graded, nooa_termination_reason=model_call_timeout).
     model_call_timeout_secs: float = Field(default=1800, gt=0)

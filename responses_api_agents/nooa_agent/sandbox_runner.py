@@ -196,6 +196,7 @@ class SandboxedNOOARunner:
             windows=request.windows,
             call_timeout_secs=config.model_call_timeout_secs,
             call_retries=config.model_call_retries,
+            max_context_tokens=config.context_window,
         )
         Path(config.socket_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
         token = secrets.token_urlsafe(32)

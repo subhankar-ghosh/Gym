@@ -69,6 +69,17 @@ class PolicyContextFull(RuntimeError):
         self.detail = detail
 
 
+# RL mode output cap: max_output_tokens <= max context - prompt - CONTEXT_MARGIN_TOKENS
+# (vLLM rejects prompt + max_tokens > max context). Below MIN_OUTPUT_TOKENS the context is full.
+CONTEXT_MARGIN_TOKENS = 256
+MIN_OUTPUT_TOKENS = 1024
+CHARS_PER_TOKEN = 3  # conservative estimate (tool output and code run 3.5-4 chars per token)
+
+
+def _estimate_tokens(value: Any) -> int:
+    return -(-len(json.dumps(value, ensure_ascii=False)) // CHARS_PER_TOKEN)
+
+
 def is_context_full_error(error: BaseException) -> bool:
     """A model-server 400 saying the prompt no longer fits the context window."""
     return isinstance(error, PolicyContextFull) or (
@@ -236,6 +247,7 @@ class _Conversation:
     items: list[dict[str, Any]]  # the last request's input followed by its reply
     instructions: str | None
     tools: list[dict[str, Any]]
+    tokens: int | None = None  # exact token count of ``items`` (the call's usage: prompt + output)
 
 
 @dataclass(slots=True)
@@ -290,7 +302,10 @@ class AppendOnlyHistory:
 
     def state_dict(self) -> list[dict[str, Any]]:
         """JSON-able state, so a resumed episode keeps extending the same conversations."""
-        return [{"items": c.items, "instructions": c.instructions, "tools": c.tools} for c in self._conversations]
+        return [
+            {"items": c.items, "instructions": c.instructions, "tools": c.tools, "tokens": c.tokens}
+            for c in self._conversations
+        ]
 
     def load_state_dict(self, conversations: list[dict[str, Any]]) -> None:
         self._conversations = [_Conversation(**conversation) for conversation in conversations]
@@ -301,10 +316,11 @@ class AppendOnlyHistory:
         instructions: str | None,
         tools: list[dict[str, Any]],
         output: list[dict[str, Any]],
+        tokens: int | None = None,
     ) -> None:
         if projection.conversation is not None:
             self._conversations.remove(projection.conversation)
-        self._conversations.append(_Conversation(projection.items + output, instructions, tools))
+        self._conversations.append(_Conversation(projection.items + output, instructions, tools, tokens))
 
 
 @dataclass(slots=True)
@@ -463,6 +479,7 @@ class GymResponsesLLM(UnifiedLLM):
         call_timeout_secs: float | None = None,
         call_retries: int = 0,
         append_only: bool | None = None,
+        max_context_tokens: int | None = None,
     ) -> None:
         super().__init__(model=model)
         self._server_client = server_client
@@ -481,6 +498,9 @@ class GymResponsesLLM(UnifiedLLM):
         if append_only is None:
             append_only = f"/{TOKEN_CAPTURE_PATH_SEGMENT}/" in model_url_path
         self._history = AppendOnlyHistory() if append_only else None
+        # RL mode (append-only): cap each call's output to the room left in the context.
+        self._max_context_tokens = max_context_tokens
+        self._context_full: PolicyContextFull | None = None
         # RL mode (windows): only one strict chain of calls is trained; see StrictChain.
         self._chain = StrictChain() if windows is not None else None
         if windows is not None:
@@ -506,6 +526,19 @@ class GymResponsesLLM(UnifiedLLM):
             self._history.load_state_dict(state["history"])
         if self._chain is not None and state.get("chain") is not None:
             self._chain.load_state_dict(state["chain"])
+
+    @staticmethod
+    def _prompt_tokens(projection: _Projection, request: dict[str, Any]) -> int:
+        """Prompt tokens of ``request``: exact for the part it extends, estimated for the rest.
+
+        The extended conversation's count is the earlier call's usage (prompt + output tokens,
+        which equals the capture ledger's cum_len for that call). New items, and a request that
+        extends nothing, are estimated at CHARS_PER_TOKEN.
+        """
+        conversation = projection.conversation
+        if conversation is not None and conversation.tokens is not None:
+            return conversation.tokens + _estimate_tokens(request["input"][len(conversation.items) :])
+        return _estimate_tokens([request["input"], request.get("instructions"), request.get("tools")])
 
     def _offchain(self, detail: str) -> None:
         self._state.gaps.append(ObservationGap(code="relay_call_offchain", detail=detail))
@@ -563,6 +596,9 @@ class GymResponsesLLM(UnifiedLLM):
         output_model: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
+        if self._context_full is not None:
+            # The context stays full: NOOA would only resend the same request.
+            raise PolicyContextFull(self._context_full.detail)
         input_items, instructions = _responses_input(messages, gaps=self._state.gaps)
         tool_schemas = [_responses_tool_schema(tool) for tool in tools or []]
         anchor = None
@@ -612,6 +648,15 @@ class GymResponsesLLM(UnifiedLLM):
 
         # Explicit Gym rollout controls take precedence over NOOA's per-call settings.
         request.update(self._sampling_overrides)
+        if self._max_context_tokens is not None and projection is not None:
+            prompt = self._prompt_tokens(projection, request)
+            room = self._max_context_tokens - prompt - CONTEXT_MARGIN_TOKENS
+            if room < MIN_OUTPUT_TOKENS:
+                self._context_full = PolicyContextFull(
+                    f"prompt ~{prompt} tokens leaves {room} output tokens of {self._max_context_tokens}"
+                )
+                raise PolicyContextFull(self._context_full.detail)
+            request["max_output_tokens"] = min(request.get("max_output_tokens") or room, room)
         body = NeMoGymResponseCreateParamsNonStreaming.model_validate(request)
         call = GymModelCall(
             model_ref=ModelServerRef(name=self._model_server_name, type="responses_api_models"),
@@ -653,7 +698,7 @@ class GymResponsesLLM(UnifiedLLM):
                 error.message = f"{error.message}: {content}"
             if self._history is None or not is_context_full_error(error):
                 raise
-            context_full = PolicyContextFull(error.message)
+            context_full = self._context_full = PolicyContextFull(error.message)
         if context_full is not None:
             # Raised outside the except block so NOOA's cause walk cannot find the 400.
             raise context_full
@@ -661,7 +706,11 @@ class GymResponsesLLM(UnifiedLLM):
         response = NeMoGymResponse.model_validate(raw)
         call.response = response
         if projection is not None:
-            self._history.commit(projection, instructions, tool_schemas, [_dump(item) for item in response.output])
+            usage = response.usage
+            tokens = None if usage is None else usage.input_tokens + usage.output_tokens
+            self._history.commit(
+                projection, instructions, tool_schemas, [_dump(item) for item in response.output], tokens
+            )
             if projection.fragment_reason is not None:
                 self._state.fragment_roots.append(FragmentRoot(self._calls, projection.fragment_reason))
                 self._state.gaps.append(
