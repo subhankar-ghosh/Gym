@@ -19,10 +19,10 @@ The worker (``sandbox/worker.py``) posts each NOOA model call here. The relay ma
 in embedded mode. Echoed assistant turns carry ``relay_reply_id``; they are replaced by the
 stored Gym response, so the model sees its exact earlier output.
 
-Each call has a client-side timeout and bounded retries (a reply the client never reads must
-not hang the episode). Errors that end the episode (policy budget, context full, invalid
-output, timeouts and transient failures after the retries) are kept in ``terminal_error``;
-the runner then stops the worker.
+``GymResponsesLLM`` bounds each model request (timeout and retries, ``ModelCallTimeout``).
+Errors that end the episode (policy budget, context full, invalid output, model-call timeout,
+transient model-server failures) are kept in ``terminal_error``; the runner then stops the
+worker.
 """
 
 from __future__ import annotations
@@ -44,19 +44,15 @@ from nemo_gym.rollout_observability import ObservationGap
 from responses_api_agents.nooa_agent.gym_llm import (
     GymResponsesLLM,
     InvalidPolicyOutputError,
+    ModelCallTimeout,
     PolicyCallBudgetExceeded,
     RolloutLLMState,
     is_context_full_error,
 )
-from responses_api_agents.nooa_agent.windows import WindowRecorder
 
 
 LOGGER = logging.getLogger(__name__)
 MAX_REQUEST_BYTES = 512 << 20  # the whole history is posted on every call
-
-
-class ModelCallTimeout(RuntimeError):
-    """A model call got no reply within the timeout, every attempt. Ends the episode (graded)."""
 
 
 def termination_reason(error: BaseException) -> str | None:
@@ -132,16 +128,10 @@ class LLMRelay:
         llm: GymResponsesLLM,
         state: RolloutLLMState,
         socket_path: str,
-        call_timeout_secs: float,
-        call_retries: int,
-        windows: WindowRecorder | None = None,
     ) -> None:
         self._llm = llm
         self._state = state
         self.socket_path = socket_path
-        self._call_timeout = call_timeout_secs
-        self._retries = call_retries
-        self._windows = windows
         self._replies: dict[str, Any] = {}  # relay reply id -> GymResponsesLLM's LLMResponse
         self._runner: web.AppRunner | None = None
         self.terminal = asyncio.Event()
@@ -196,36 +186,12 @@ class LLMRelay:
         return kept
 
     async def call(self, body: dict[str, Any]) -> dict[str, Any]:
-        """One NOOA model call with timeout and retries; returns the reply for the worker."""
+        """One NOOA model call; returns the reply for the worker."""
         messages = [self._message(message) for message in body["messages"]]
         tools = [RelayTool(**tool) for tool in body.get("tools") or []]
         output_model = _output_model(body["output_schema"]) if body.get("output_schema") else None
         kwargs = dict(body.get("kwargs") or {})
-        last: BaseException | None = None
-        for attempt in range(self._retries + 1):
-            if self._windows is not None:
-                await self._windows.wait_resumed()  # a trainer pause is not a timeout
-            try:
-                async with asyncio.timeout(self._call_timeout) as deadline:
-                    response = await self._llm.acall(messages, tools, output_model, **kwargs)
-                break
-            except TimeoutError as error:
-                if not deadline.expired():
-                    last = error  # a timeout below us (HTTP client): transient
-                else:
-                    last = ModelCallTimeout(
-                        f"no model reply within {self._call_timeout}s ({attempt + 1} attempts)"
-                    )
-                LOGGER.warning("model call attempt %d timed out: %s", attempt + 1, last)
-            except Exception as error:  # noqa: BLE001 -- classified below
-                if termination_reason(error) is not None or not is_transient(error):
-                    raise
-                last = error
-                LOGGER.warning("model call attempt %d failed: %s: %s", attempt + 1, type(error).__name__, error)
-        else:
-            assert last is not None
-            raise last
-
+        response = await self._llm.acall(messages, tools, output_model, **kwargs)
         reply_id = uuid4().hex
         self._replies[reply_id] = response
         raw = response.raw_response

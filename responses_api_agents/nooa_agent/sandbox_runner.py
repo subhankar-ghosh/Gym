@@ -181,15 +181,14 @@ class SandboxedNOOARunner:
             on_call=trace.on_model_call,
             sampling_overrides=sampling_overrides,
             windows=request.windows,
+            call_timeout_secs=config.model_call_timeout_secs,
+            call_retries=config.model_call_retries,
         )
         Path(config.socket_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
         relay = LLMRelay(
             llm=llm,
             state=state,
             socket_path=str(Path(config.socket_dir) / f"{uuid4().hex[:16]}.sock"),
-            call_timeout_secs=config.model_call_timeout_secs,
-            call_retries=config.model_call_retries,
-            windows=request.windows,
         )
 
         process: asyncio.subprocess.Process | None = None

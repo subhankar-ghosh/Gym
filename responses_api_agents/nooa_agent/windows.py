@@ -213,10 +213,6 @@ class WindowRecorder:
         finally:
             self._idle.set()
 
-    async def wait_resumed(self) -> None:
-        """Return once policy calls may run (at once unless suspended)."""
-        await self._resumed.wait()
-
     @property
     def suspended(self) -> bool:
         return self._suspended_at is not None

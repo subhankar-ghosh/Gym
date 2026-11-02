@@ -47,6 +47,10 @@ class InvalidPolicyOutputError(ValueError):
     """A successful model request whose output does not satisfy the method contract."""
 
 
+class ModelCallTimeout(RuntimeError):
+    """No model reply within ``call_timeout_secs`` on any attempt; the episode ends (graded)."""
+
+
 # vLLM: "Prompt length of N ... fills or exceeds" and "maximum context length is N tokens".
 _CONTEXT_FULL_RE = re.compile(r"prompt length|fills or exceeds|context length", re.IGNORECASE)
 
@@ -235,6 +239,8 @@ class GymResponsesLLM(UnifiedLLM):
         on_call: Callable[[GymModelCall], None] | None = None,
         sampling_overrides: dict[str, Any] | None = None,
         windows: WindowRecorder | None = None,
+        call_timeout_secs: float | None = None,
+        call_retries: int = 0,
     ) -> None:
         super().__init__(model=model)
         self._server_client = server_client
@@ -245,6 +251,10 @@ class GymResponsesLLM(UnifiedLLM):
         self._sampling_overrides = dict(sampling_overrides or {})
         self._cookies = cookies
         self._windows = windows
+        # Client-side limit per model request: a reply the server sent but this client never
+        # read must not hang the episode. A timed-out request is sent again call_retries times.
+        self._call_timeout_secs = call_timeout_secs
+        self._call_retries = call_retries
         self._calls = 0
         self._lock = asyncio.Lock()
 
@@ -320,12 +330,23 @@ class GymResponsesLLM(UnifiedLLM):
         self._state.calls.append(call)
         if self._on_call is not None:
             self._on_call(call)
-        http_response = await self._server_client.post(
-            server_name=self._model_server_name,
-            url_path=self._model_url_path,
-            json=body,
-            cookies=self._cookies,
-        )
+        for attempt in range(self._call_retries + 1):
+            try:
+                async with asyncio.timeout(self._call_timeout_secs) as deadline:
+                    http_response = await self._server_client.post(
+                        server_name=self._model_server_name,
+                        url_path=self._model_url_path,
+                        json=body,
+                        cookies=self._cookies,
+                    )
+                break
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+        else:
+            raise ModelCallTimeout(
+                f"no model reply within {self._call_timeout_secs}s ({self._call_retries + 1} attempts)"
+            )
         try:
             await raise_for_status(http_response)
         except aiohttp.ClientResponseError as error:
