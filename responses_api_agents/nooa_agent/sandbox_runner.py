@@ -20,6 +20,9 @@ network namespaces, Landlock, only this episode's workspace and task data visibl
 connection is the model relay (``llm_relay.py``) on a Unix socket, bridged to
 127.0.0.1:8000 in the sandbox. Every model call is made here by ``GymResponsesLLM``.
 
+Only the worker's own calls reach the model: the relay needs a per-episode token, which the
+worker gets on stdin (see ``llm_relay.py`` and ``sandbox/relay_secret.py``).
+
 The episode ends when the worker exits, when the relay reports an episode-ending error
 (policy budget, context full, model-call timeout), or when the Gym episode timeout cancels
 it. The worker's process group is always stopped before ``run`` returns, so the final file
@@ -31,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import signal
 from pathlib import Path
 from typing import Any
@@ -70,9 +74,15 @@ class SandboxedNOOARunner:
         self._max_policy_calls = max_policy_calls
         self._hide_paths = [*sandbox.hide_paths, *(hide_paths or [])]
 
-    def command(self, workspace: Path) -> list[str]:
+    def _hidden(self, seed: dict[str, Any]) -> list[str]:
+        """Configured hide paths plus the ones the resources server names (its private bank)."""
+        return [*self._hide_paths, *(path for path in seed.get("hide_paths") or [] if path not in self._hide_paths)]
+
+    def command(self, seed: dict[str, Any]) -> list[str]:
         config = self._config
         worker = [config.python, str(SANDBOX_DIR / "worker.py")]
+        if config.isolate:
+            worker.append("--harden")
         if config.preflight:
             preflight = [
                 "--require-url",
@@ -80,10 +90,13 @@ class SandboxedNOOARunner:
                 "--time-limit",
                 str(config.preflight_time_limit_secs),
                 "--own-run-root",
-                str(workspace),
+                str(seed["workspace"]),
             ]
-            if self._hide_paths:
-                preflight += ["--deny-path", *self._hide_paths]
+            # Visible next to the own run dir when they share its parents.
+            for path in (seed.get("data_dir"), config.gpu_queue_dir):
+                if path:
+                    preflight += ["--allow-visible", str(path)]
+            preflight += ["--deny-path", *self._hidden(seed), "/proc/1/root", "/proc/1/environ"]
             worker += ["--preflight-args", json.dumps(preflight)]
         worker += [
             "--relay-timeout",
@@ -145,8 +158,8 @@ class SandboxedNOOARunner:
             if seed.get("stage_root") and seed.get("data_dir"):
                 env["NOOA_STAGE_ROOT"] = str(seed["stage_root"])
                 env["NOOA_DATA_ROOT"] = str(seed["data_dir"])
-            if self._hide_paths:
-                env["NOOA_HIDE_PATHS"] = ":".join(self._hide_paths)
+            if hidden := self._hidden(seed):
+                env["NOOA_HIDE_PATHS"] = ":".join(hidden)
             if config.landlock:
                 env["NOOA_LANDLOCK"] = "1"
                 if config.landlock_read_only:
@@ -185,10 +198,13 @@ class SandboxedNOOARunner:
             call_retries=config.model_call_retries,
         )
         Path(config.socket_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        token = secrets.token_urlsafe(32)
         relay = LLMRelay(
             llm=llm,
             state=state,
             socket_path=str(Path(config.socket_dir) / f"{uuid4().hex[:16]}.sock"),
+            token=token,
+            windows=request.windows,
         )
 
         process: asyncio.subprocess.Process | None = None
@@ -197,14 +213,21 @@ class SandboxedNOOARunner:
         try:
             with (workspace / "logs" / "worker.log").open("ab") as log:
                 process = await asyncio.create_subprocess_exec(
-                    *self.command(workspace),
+                    *self.command(request.seed),
                     env=self.environment(request.seed, relay.socket_path),
                     cwd=workspace,
-                    stdin=asyncio.subprocess.DEVNULL,
+                    stdin=asyncio.subprocess.PIPE,
                     stdout=log,
                     stderr=asyncio.subprocess.STDOUT,
                     start_new_session=True,
                 )
+            # The token's only copy outside this process; the worker reads it, then closes stdin.
+            try:
+                process.stdin.write(f"{token}\n".encode())
+                await process.stdin.drain()
+            except ConnectionError:
+                pass  # the worker already exited; handled below like any early exit
+            process.stdin.close()
             exited = asyncio.ensure_future(process.wait())
             ended = asyncio.ensure_future(relay.terminal.wait())
             try:

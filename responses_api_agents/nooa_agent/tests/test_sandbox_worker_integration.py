@@ -21,6 +21,7 @@ Needs unprivileged user namespaces and Landlock. Paths of that interpreter outsi
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +50,28 @@ checks["visible"] = str(r.text)
 await self.shell.run("printf 'id,y\\\\n1,1\\\\n2,0\\\\n' > submission/submission.csv")
 r = await self.shell.run("bash VALIDATOR submission/submission.csv; echo rc=$?")
 checks["validator"] = str(r.text)
+intrude = '''
+import http.client, json, os
+connection = http.client.HTTPConnection("127.0.0.1", 8000, timeout=10)
+connection.request("POST", "/nooa/v1/call", body=json.dumps({"messages": [{"role": "user", "content": "x"}]}))
+out = {"relay": connection.getresponse().status, "readable": [], "workers": 0}
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        cmdline = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        continue
+    if b"worker.py" in cmdline and int(pid) != os.getpid():
+        out["workers"] += 1
+        try:
+            open(f"/proc/{pid}/environ", "rb").read(1)
+            out["readable"].append(pid)
+        except OSError:
+            pass
+print(json.dumps(out))
+'''
+await self.shell.write_file("task/tmp/intrude.py", intrude)
+r = await self.shell.run("python3 task/tmp/intrude.py")
+checks["intrude"] = str(r.text)
 await self.shell.write_file("logs/probe.json", json.dumps(checks))
 print(checks)
 """
@@ -130,6 +153,11 @@ async def test_real_worker_in_the_sandbox(tmp_path: Path) -> None:
     assert all(name not in visible for name in ("other", "task-2", "answers.csv")), visible
     assert visible.count("Permission denied") == 3  # episodes/, stage/ and the hidden dir
     assert "Submission is valid." in probe_result["validator"] and "rc=0" in probe_result["validator"]
+    # Agent code: its call without the token is refused, and no worker process's environ is readable.
+    intrude = json.loads(re.search(r'\{"relay".*?\}', probe_result["intrude"]).group())
+    assert intrude["relay"] == 403 and intrude["workers"] >= 1 and intrude["readable"] == [], intrude
+    assert any(gap.code == "relay_call_denied" for gap in result.episode.observations.gaps)
+    assert len(requests) == 2  # only the worker's own calls reached the model
     assert result.termination_reason is None and result.return_value["stop_reason"] == "agent_finished"
     # The second request replays the first reply's exact output and the cell's output.
     second = requests[1]

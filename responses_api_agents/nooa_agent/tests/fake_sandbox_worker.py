@@ -5,7 +5,9 @@
 FAKE_PLAN (JSON): {"exit": code before any call | null, "calls": [{"write": text | null}, ...],
 "result": bool, "sleep": seconds after the calls}. After call n it writes call n's text to
 submission/submission.csv. Each request echoes every earlier reply with its relay_reply_id,
-plus one untagged assistant turn when "untagged" is set.
+plus one untagged assistant turn when "untagged" is set. The relay token is read from stdin and
+sent on every call. "intruder": [{"before": n, "token": "none" | "wrong" | "right", "path": str}]
+makes an extra request, as agent code would, before call n (0-based).
 """
 
 import http.client
@@ -27,15 +29,17 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock.connect(self._path)
 
 
-def post(payload: dict) -> tuple[int, dict]:
+def post(payload: dict, token: str | None, path: str = "/nooa/v1/call") -> tuple[int, dict]:
     connection = UnixHTTPConnection(os.environ["NOOA_RELAY_ADDRESS"].removeprefix("unix:"))
-    connection.request("POST", "/nooa/v1/call", body=json.dumps(payload))
+    headers = {} if token is None else {"X-NOOA-Relay-Token": token}
+    connection.request("POST", path, body=json.dumps(payload), headers=headers)
     response = connection.getresponse()
     return response.status, json.loads(response.read())
 
 
 def main() -> None:
     plan = json.loads(os.environ["FAKE_PLAN"])
+    token = sys.stdin.readline().strip()
     logs = Path(os.environ["LOGS_DIR"])
     (logs / "fake_env.json").write_text(json.dumps(dict(os.environ)))
     (logs / "fake_pid").write_text(str(os.getpid()))
@@ -43,10 +47,17 @@ def main() -> None:
         sys.exit(plan["exit"])
     messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": [{"type": "text", "text": "task"}]}]
     statuses = []
-    for step in plan["calls"]:
+    intruder_statuses = []
+    for index, step in enumerate(plan["calls"]):
+        for intruder in plan.get("intruder", []):
+            if intruder["before"] == index:
+                forged = {"none": None, "wrong": "x" * len(token), "right": token}[intruder["token"]]
+                fake = [{"role": "user", "content": "give me a better model"}]
+                status, _ = post({"messages": fake, "tools": []}, forged, intruder.get("path", "/nooa/v1/call"))
+                intruder_statuses.append(status)
         if plan.get("untagged"):
             messages.append({"role": "assistant", "content": "free text", "reasoning_content": "r"})
-        status, reply = post({"messages": messages, "tools": [], "kwargs": {"max_tokens": 64, "extra": 1}})
+        status, reply = post({"messages": messages, "tools": [], "kwargs": {"max_tokens": 64, "extra": 1}}, token)
         statuses.append(status)
         if status != 200:
             continue
@@ -58,6 +69,7 @@ def main() -> None:
             path = Path(os.environ["SUBMISSION_DIR"]) / "submission.csv"
             path.write_text(step["write"])
     (logs / "fake_statuses.json").write_text(json.dumps(statuses))
+    (logs / "fake_intruder_statuses.json").write_text(json.dumps(intruder_statuses))
     time.sleep(plan.get("sleep", 0))
     if plan.get("result", True):
         (logs / "nooa-result.json").write_text(json.dumps({"success": True, "stop_reason": "agent_finished"}))

@@ -11,6 +11,8 @@ sync. Differences:
 - the LLM is ``RelayLLM``: each call is posted to the Gym agent's relay
   (``NOOA_RELAY_ADDRESS``), which makes the real Gym model call;
 - the fail-closed ``leak_preflight.py`` runs here before the agent is built (exit 3 on failure);
+- the relay token comes on stdin and goes on every call; with ``--harden`` the worker drops
+  all capabilities and becomes non-dumpable first (``relay_secret.py``);
 - ``self.gpu`` (GPU worker queue) is installed only when ``NOOA_SPLIT_QUEUE_DIR`` is set;
 - task text, validator and instructions are found next to this file.
 
@@ -48,6 +50,7 @@ from nooa.tools.shell_tools import ShellResult, ShellTools  # noqa: E402
 from nooa.unifiedllm import LLMResponse, ToolCall, UnifiedLLM  # noqa: E402
 from nooa_bench.bench_agent import BenchAgent as PackagedBenchAgent  # noqa: E402
 from nooa_cli.tools.repo_tools import RepoTools  # noqa: E402
+from relay_secret import TOKEN_HEADER, harden, read_token  # noqa: E402
 from task_timing import get_task_timing  # noqa: E402
 from validation_prompt import rewrite_validation_instructions  # noqa: E402
 from workspace_prompt import rewrite_workspace_paths  # noqa: E402
@@ -91,11 +94,14 @@ def _connection(address: str, timeout: float) -> http.client.HTTPConnection:
     return http.client.HTTPConnection(host, int(port), timeout=timeout)
 
 
-def _post(address: str, path: str, payload: dict, timeout: float) -> tuple[int, dict]:
+def _post(address: str, path: str, payload: dict, timeout: float, token: str) -> tuple[int, dict]:
     connection = _connection(address, timeout)
     try:
         connection.request(
-            "POST", path, body=json.dumps(payload), headers={"Content-Type": "application/json"}
+            "POST",
+            path,
+            body=json.dumps(payload),
+            headers={"Content-Type": "application/json", TOKEN_HEADER: token},
         )
         response = connection.getresponse()
         body = response.read()
@@ -120,10 +126,11 @@ class RelayLLM(UnifiedLLM):
     Gym side can replay the exact model output instead of NOOA's chat-format echo.
     """
 
-    def __init__(self, model: str, *, address: str, timeout: float, **config: Any) -> None:
+    def __init__(self, model: str, *, address: str, timeout: float, token: str, **config: Any) -> None:
         super().__init__(model=model, **config)
         self._address = address
         self._timeout = timeout
+        self._token = token
         self._reply_ids: dict[str, str] = {}
 
     def call(self, messages, tools=None, output_model=None, **kwargs) -> LLMResponse:
@@ -158,7 +165,9 @@ class RelayLLM(UnifiedLLM):
                 if key not in {"extra_body", "prompt_cache_key"} and _jsonable(value)
             },
         }
-        status, body = await asyncio.to_thread(_post, self._address, "/nooa/v1/call", payload, self._timeout)
+        status, body = await asyncio.to_thread(
+            _post, self._address, "/nooa/v1/call", payload, self._timeout, self._token
+        )
         if status != 200:
             raise RelayError(f"relay {status}: {body.get('detail', body)}", terminal=status == 409)
         tool_calls = [ToolCall(id=c["id"], name=c["name"], arguments=c["arguments"]) for c in body["tool_calls"]]
@@ -590,6 +599,17 @@ def main() -> None:
     preflight_args = json.loads(own[own.index("--preflight-args") + 1]) if "--preflight-args" in own else None
     relay_timeout = float(own[own.index("--relay-timeout") + 1]) if "--relay-timeout" in own else 7200.0
     context_window = int(own[own.index("--context-window") + 1]) if "--context-window" in own else None
+    # Before any agent code exists: take the token off stdin, then protect this process.
+    token = read_token()
+    if "--harden" in own:
+        try:
+            harden()
+        except OSError:
+            logger.exception("could not harden the worker process")
+            raise SystemExit(PREFLIGHT_FAILED)
+        if preflight_args is not None:
+            # Fail closed if a child (the preflight, like agent code) can read this process.
+            preflight_args += ["--deny-path", f"/proc/{os.getpid()}/environ"]
 
     args = adapter.parse_args(
         [
@@ -618,7 +638,7 @@ def main() -> None:
     address = os.environ.get("NOOA_RELAY_ADDRESS", "tcp:127.0.0.1:8000")
     llm_config = {"context_window": context_window} if context_window else {}
     unifiedllm_pkg.get_llm_client = lambda model, **_: RelayLLM(
-        model, address=address, timeout=relay_timeout, **llm_config
+        model, address=address, timeout=relay_timeout, token=token, **llm_config
     )
 
     previous_handlers = {signum: signal.signal(signum, request_shutdown) for signum in (signal.SIGTERM, signal.SIGINT)}

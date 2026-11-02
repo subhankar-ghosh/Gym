@@ -1,13 +1,13 @@
 #!/bin/bash
 # NeMo-Gym nooa_agent port of the RL pilot's isolate_task.sh (mlebench-nemo00agents,
 # scripts/nooa-rl/pilot/overrides/scripts/nooa-mle-localworker/isolate_task.sh, snapshot of
-# 2026-11-01 20:4x). Keep in sync. Changes from the source are marked "Gym:":
+# 2026-11-02 06:54). Keep in sync. Changes from the source are marked "Gym:":
 # - helper scripts are found next to this file, not under /workspace/scripts;
-# - NOOA_STAGE_ROOT: the staged-data root is covered and only NOOA_DATA_ROOT is bound back;
+# - NOOA_STAGE_ROOT: the staged-data root is covered and only NOOA_DATA_ROOT (one dir,
+#   read-only) is bound back;
 # - NOOA_HIDE_PATHS (colon-separated): each existing dir is covered by an empty tmpfs;
 # - NOOA_LANDLOCK_RO (colon-separated): more read-only Landlock paths (an interpreter outside /opt);
-# - with NOOA_TASK_ROOT, the bridge starts in the setup stage: in the nested (locking) user
-#   namespace, net_bridge.py cannot bring up loopback (EPERM, the netns belongs to the outer one).
+#   the image paths /workspace/{scripts,agents} and /home/instructions*.txt are not allowed.
 #
 # Give one worker-local task a private PID namespace.
 #
@@ -140,24 +140,22 @@ case "${NOOA_ISOLATE_STAGE:-}" in
       NOOA_ISOLATE_STAGE=setup "${env_args[@]}" /bin/bash "$self" "$@"
     ;;
   setup)
+    # The bridge needs the user namespace that owns the network namespace (to bring lo up),
+    # so it starts here; its server stays outside the nested namespace below.
+    bridge=() lock=()
+    if [[ -n "${NOOA_LLM_SOCKET:-}" ]]; then
+      bridge=("$python_bin" "$here/net_bridge.py" task "$NOOA_LLM_SOCKET" 8000 --)
+    fi
     if [[ -n "${NOOA_TASK_ROOT:-}" ]]; then
       hide_other_runs
-      bridge=()  # Gym: see the header
-      if [[ -n "${NOOA_LLM_SOCKET:-}" ]]; then
-        bridge=("$python_bin" "$here/net_bridge.py" task "$NOOA_LLM_SOCKET" 8000 --)
-      fi
       # A nested user namespace locks the mounts above.
-      exec "${bridge[@]}" "$unshare_bin" --user --map-root-user --mount /usr/bin/env NOOA_ISOLATE_STAGE=run \
-        NOOA_BRIDGE_UP="${NOOA_LLM_SOCKET:+1}" HOME=/tmp/home /bin/bash "$self" "$@"
+      lock=("$unshare_bin" --user --map-root-user --mount)
     fi
-    exec /usr/bin/env NOOA_ISOLATE_STAGE=run /bin/bash "$self" "$@"
+    exec "${bridge[@]}" "${lock[@]}" /usr/bin/env NOOA_ISOLATE_STAGE=run \
+      ${NOOA_TASK_ROOT:+HOME=/tmp/home} /bin/bash "$self" "$@"
     ;;
   run)
-    bridge=() landlock=()
-    if [[ -n "${NOOA_LLM_SOCKET:-}" && "${NOOA_BRIDGE_UP:-}" != 1 ]]; then
-      bridge=("$python_bin" "$here/net_bridge.py"
-        task "$NOOA_LLM_SOCKET" 8000 --)
-    fi
+    landlock=()
     if [[ "${NOOA_LANDLOCK:-0}" == "1" ]]; then
       landlock=("$python_bin" -I "$here/landlock_exec.py" --rw /tmp --rw /dev)
       for path in /usr /lib /lib32 /lib64 /bin /sbin /etc /opt /proc /sys /run \
@@ -173,7 +171,7 @@ case "${NOOA_ISOLATE_STAGE:-}" in
       done
       landlock+=(--)
     fi
-    exec /usr/bin/env -u NOOA_ISOLATE_STAGE -u NOOA_BRIDGE_UP "${bridge[@]}" "${landlock[@]}" "$@"
+    exec /usr/bin/env -u NOOA_ISOLATE_STAGE "${landlock[@]}" "$@"
     ;;
   *)
     echo "Unknown NOOA_ISOLATE_STAGE" >&2

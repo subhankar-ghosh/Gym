@@ -61,7 +61,21 @@ worker process (`sandbox/worker.py`, the NOOA image's interpreter), started by `
 - The only connection is the model relay (`llm_relay.py`, a Unix socket, 127.0.0.1:8000 in the sandbox). Every
   NOOA model call is made here by `GymResponsesLLM`, so budgets, windows and token capture apply. Each call has a
   timeout (`model_call_timeout_secs`) and retries; then the episode ends graded (`model_call_timeout`).
+- Only the worker's own calls reach the model. Agent code can also connect to 127.0.0.1:8000, so the relay
+  needs a per-episode token. The runner writes it to the worker's stdin; it is never in an environment,
+  command line or file. In the sandbox the worker drops all capabilities and becomes non-dumpable
+  (`sandbox/relay_secret.py`), so its child processes (shell commands, scripts) cannot read its memory or
+  `/proc` files. Refused requests never reach the model, so they are never trained on. No token or another
+  path: recorded (gap `relay_call_denied`), no penalty. Wrong token: gap `relay_call_forged`, and the open
+  window gets the cheat penalty (later windows masked).
+- Residual risk: NOOA runs its Python cells inside the worker process (NOOA calls its restrictions a
+  guardrail, not a boundary). A cell can read the token or call the worker's LLM client, and the relay
+  cannot tell such a call from NOOA's own. Those calls go through and are trained on. Closing this needs
+  NOOA to run cells out of process.
 - `leak_preflight.py` runs in the sandbox before the first model call; a failure ends the episode masked.
+  It checks the own run root (siblings hidden), the data dir and GPU queue as allowed, and denies the hide
+  paths, the resources server's private bank (seed `hide_paths`), `/proc/1/{root,environ}` and the
+  worker's own `/proc/<pid>/environ`.
 - `gpu_queue_dir` enables `self.gpu.run` (GPU worker queue). After each turn the worker saves a NOOA snapshot
   (`logs/nooa-agent-state.sqlite3`), `turns_completed` and the submission history.
 - The policy model server needs `chat_template_kwargs: {truncate_history_thinking: false}`.
@@ -70,7 +84,8 @@ Vendored from the mlebench-nemo00agents repo (keep in sync): `leak_preflight.py`
 `net_bridge.py` (scripts/nooa-rl); `remote_gpu_shell.py`, `queue_protocol.py`, `task_timing.py`
 (scripts/nooa-kaggle-split); `workspace_prompt.py`, `validation_prompt.py`, `split_prompt.py`,
 `instructions.txt`, `vendor/scripts/shared/*`. Ported with marked changes: `isolate_episode.sh`
-(isolate_task.sh), `validate_submission.sh`, `worker.py` (split_worker_adapter.py).
+(isolate_task.sh), `validate_submission.sh`, `worker.py` (split_worker_adapter.py). Gym only:
+`relay_secret.py`.
 
 Opt-in test of the real worker: `NOOA_TEST_WORKER_PYTHON=<python with nooa, nooa_bench, nooa_cli>` (needs user
 namespaces and Landlock; keep pytest's basetemp outside /tmp).

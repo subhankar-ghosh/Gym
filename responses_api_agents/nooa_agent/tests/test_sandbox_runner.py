@@ -88,7 +88,7 @@ def sandboxed_agent(
 
     client = server_client()
     object.__setattr__(client, "post", AsyncMock(side_effect=post))
-    monkeypatch.setattr(SandboxedNOOARunner, "command", lambda self, workspace: [sys.executable, str(FAKE_WORKER)])
+    monkeypatch.setattr(SandboxedNOOARunner, "command", lambda self, seed: [sys.executable, str(FAKE_WORKER)])
     sandbox_config = {
         "python": sys.executable,
         "isolate": False,
@@ -212,17 +212,31 @@ def test_isolated_command_and_environment(monkeypatch) -> None:
     runner = SandboxedNOOARunner(
         sandbox=sandbox, server_client=None, model_server_name="policy", max_policy_calls=5, hide_paths=["/reg"]
     )
-    seed = {"workspace": "/runs/episodes/e1", "runs_root": "/runs", "data_dir": "/stage/t", "stage_root": "/stage"}
+    seed = {
+        "workspace": "/runs/episodes/e1",
+        "runs_root": "/runs",
+        "data_dir": "/stage/t",
+        "stage_root": "/stage",
+        "hide_paths": ["/bank/private", "/reg"],
+    }
     env = runner.environment(seed, "/tmp/nooa-relay/x.sock")
     assert "WANDB_API_KEY" not in env and not any("TOKEN" in name or "SECRET" in name for name in env)
     assert env["NOOA_LLM_SOCKET"] == "/tmp/nooa-relay/x.sock" and env["NOOA_LANDLOCK"] == "1"
     assert (env["NOOA_STAGE_ROOT"], env["NOOA_DATA_ROOT"], env["DATA_DIR"]) == ("/stage", "/stage/t", "/stage/t")
-    assert env["NOOA_HIDE_PATHS"] == "/private:/reg" and env["NOOA_SPLIT_QUEUE_DIR"] == "/q"
-    command = runner.command(Path("/runs/episodes/e1"))
-    assert command[:3] == [str(SANDBOX_DIR / "isolate_episode.sh"), sandbox.python, str(SANDBOX_DIR / "worker.py")]
+    assert env["NOOA_HIDE_PATHS"] == "/private:/reg:/bank/private" and env["NOOA_SPLIT_QUEUE_DIR"] == "/q"
+    command = runner.command(seed)
+    assert command[:4] == [
+        str(SANDBOX_DIR / "isolate_episode.sh"),
+        sandbox.python,
+        str(SANDBOX_DIR / "worker.py"),
+        "--harden",
+    ]
     preflight = json.loads(command[command.index("--preflight-args") + 1])
     assert preflight[:2] == ["--require-url", "http://127.0.0.1:8000/v1/models"]
-    assert preflight[-3:] == ["--deny-path", "/private", "/reg"]
+    own = preflight.index("--own-run-root")
+    assert preflight[own + 1 : own + 6] == ["/runs/episodes/e1", "--allow-visible", "/stage/t", "--allow-visible", "/q"]
+    deny = preflight[preflight.index("--deny-path") + 1 :]
+    assert deny == ["/private", "/reg", "/bank/private", "/proc/1/root", "/proc/1/environ"]
     tail = command[command.index("--") + 1 :]
     for flag, value in [("--max-iterations", "220"), ("--max-tokens", "32768"), ("--time-limit-secs", "12600")]:
         assert tail[tail.index(flag) + 1] == value

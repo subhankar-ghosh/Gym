@@ -148,6 +148,7 @@ def test_seed_stages_task_data_once(tmp_path: Path, private_root: Path) -> None:
     assert (data / "description.md").read_text() == "# task-1"
     workspace = Path(first["workspace"])
     assert first["runs_root"] == str(tmp_path / "workspaces") and first["stage_root"] == str(tmp_path / "stage")
+    assert first["hide_paths"] == [str(private_root)]  # the sandbox masks the private bank
     assert (workspace / "data").resolve() == data and workspace != Path(second["workspace"])
     assert all((workspace / name).is_dir() for name in ("code", "submission", "logs", "task/tmp"))
     assert not list((tmp_path / "stage").glob(".*"))  # no temporary dirs left

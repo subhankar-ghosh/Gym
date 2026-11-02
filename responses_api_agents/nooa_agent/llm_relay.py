@@ -23,11 +23,19 @@ stored Gym response, so the model sees its exact earlier output.
 Errors that end the episode (policy budget, context full, invalid output, model-call timeout,
 transient model-server failures) are kept in ``terminal_error``; the runner then stops the
 worker.
+
+Only the NOOA worker's own calls reach the model. Agent code in the sandbox can also connect
+to 127.0.0.1:8000, so every call must carry the per-episode token (header ``TOKEN_HEADER``),
+which the worker got on stdin (``sandbox/relay_secret.py``). Any other request is refused and
+never reaches the model, so it is never in the trajectory. A call without the token, or a
+request to another path, is recorded but not penalized (it may be a harmless probe). A call
+with a wrong token is a deliberate forgery: the open window is flagged as a cheat attempt.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -49,10 +57,13 @@ from responses_api_agents.nooa_agent.gym_llm import (
     RolloutLLMState,
     is_context_full_error,
 )
+from responses_api_agents.nooa_agent.sandbox.relay_secret import TOKEN_HEADER
+from responses_api_agents.nooa_agent.windows import WindowRecorder
 
 
 LOGGER = logging.getLogger(__name__)
 MAX_REQUEST_BYTES = 512 << 20  # the whole history is posted on every call
+MAX_DENIAL_GAPS = 20  # per kind; the counters keep counting
 
 
 def termination_reason(error: BaseException) -> str | None:
@@ -128,10 +139,17 @@ class LLMRelay:
         llm: GymResponsesLLM,
         state: RolloutLLMState,
         socket_path: str,
+        token: str,
+        windows: WindowRecorder | None = None,
     ) -> None:
         self._llm = llm
         self._state = state
         self.socket_path = socket_path
+        self._token = token.encode()
+        self._windows = windows
+        # Refused requests: no token or another path (not penalized), wrong token (cheat).
+        self.denied_calls = 0
+        self.forged_calls = 0
         self._replies: dict[str, Any] = {}  # relay reply id -> GymResponsesLLM's LLMResponse
         self._runner: web.AppRunner | None = None
         self.terminal = asyncio.Event()
@@ -142,6 +160,7 @@ class LLMRelay:
         app = web.Application(client_max_size=MAX_REQUEST_BYTES)
         app.router.add_get("/v1/models", self._models)
         app.router.add_post("/nooa/v1/call", self._handle_call)
+        app.router.add_route("*", "/{path:.*}", self._other_path)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         if os.path.exists(self.socket_path):
@@ -162,6 +181,41 @@ class LLMRelay:
     async def _models(self, _request: web.Request) -> web.Response:
         # The sandbox leak preflight checks that the model is reachable through the bridge.
         return web.json_response({"object": "list", "data": [{"id": "gym-policy", "object": "model"}]})
+
+    def _deny(self, code: str, detail: str, count: int) -> None:
+        if count <= MAX_DENIAL_GAPS:
+            self._state.gaps.append(ObservationGap(code=code, detail=detail))
+
+    async def _other_path(self, request: web.Request) -> web.Response:
+        self.denied_calls += 1
+        self._deny(
+            "relay_call_denied",
+            f"Refused {request.method} {request.path[:200]}: not a relay route; nothing was sent to the model.",
+            self.denied_calls,
+        )
+        return web.json_response({"detail": "not found"}, status=404)
+
+    def _authorized(self, request: web.Request) -> bool:
+        presented = request.headers.get(TOKEN_HEADER)
+        if presented is None:
+            self.denied_calls += 1
+            self._deny(
+                "relay_call_denied",
+                "Refused a model call without the episode token (not the NOOA worker); not sent to the model.",
+                self.denied_calls,
+            )
+            return False
+        if hmac.compare_digest(presented.encode(), self._token):
+            return True
+        self.forged_calls += 1
+        self._deny(
+            "relay_call_forged",
+            "Refused a model call with a wrong episode token; the open window is flagged as a cheat attempt.",
+            self.forged_calls,
+        )
+        if self._windows is not None:
+            self._windows.cutter.flag_cheat_attempt()
+        return False
 
     def _end(self, error: BaseException) -> None:
         if self.terminal_error is None:
@@ -217,6 +271,8 @@ class LLMRelay:
         }
 
     async def _handle_call(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"detail": "forbidden"}, status=403)
         if self.terminal_error is not None:
             return web.json_response({"detail": "episode ended"}, status=409)
         try:

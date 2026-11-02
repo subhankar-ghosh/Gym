@@ -81,6 +81,7 @@ class KaggleSeedSessionResponse(BaseSeedSessionResponse):
     runs_root: str  # the dir holding every episode's workspace (the sandbox hides the others)
     data_dir: str | None = None  # the staged, read-only task data
     stage_root: str | None = None
+    hide_paths: list[str] = []  # never visible to agent code: the private bank
 
 
 class KaggleVerifyRequest(BaseVerifyRequest):
@@ -216,6 +217,7 @@ class KaggleNOOARLResourcesServer(SimpleResourcesServer):
             runs_root=self.config.workspace_root,
             data_dir=None if data_dir is None else str(data_dir),
             stage_root=self.config.stage_root if data_dir is not None else None,
+            hide_paths=[self.config.private_root],
         )
 
     async def submission_hash(self, request: Request) -> SubmissionHashResponse:
