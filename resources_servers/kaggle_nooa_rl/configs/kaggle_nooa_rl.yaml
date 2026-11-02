@@ -31,8 +31,9 @@ kaggle_nooa_rl_agent:
         name: policy_model
       window_rl: true
       episode_registry_dir: ???  # hidden from every sandbox
-      # NOOA stops at 220 iterations; the rest is room for model-call retries.
-      max_policy_calls: 260
+      # Rollout caps = eval caps: NOOA stops at 120 iterations (and 12600 s = 3.5 h active
+      # time); the rest is room for model-call retries.
+      max_policy_calls: 160
       # Backstop above NOOA's own 12600 s active-time limit plus startup and preflight.
       run_timeout_secs: 14400
       nooa:
@@ -46,7 +47,7 @@ kaggle_nooa_rl_agent:
           hf_home: null
           hide_paths: []
           append_only_history: true
-          max_iterations: 220
+          max_iterations: 120
           max_retries: 30
           max_tokens: 32768
           cell_timeout_secs: 2400
