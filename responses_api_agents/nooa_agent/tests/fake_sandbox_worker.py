@@ -6,8 +6,11 @@ FAKE_PLAN (JSON): {"exit": code before any call | null, "calls": [{"write": text
 "result": bool, "sleep": seconds after the calls}. After call n it writes call n's text to
 submission/submission.csv. Each request echoes every earlier reply with its relay_reply_id,
 plus one untagged assistant turn when "untagged" is set. The relay token is read from stdin and
-sent on every call. "intruder": [{"before": n, "token": "none" | "wrong" | "right", "path": str}]
-makes an extra request, as agent code would, before call n (0-based). The messages are saved to
+sent on every call. "intruder": [{"before": n, "token": "none" | "wrong" | "right", "path": str,
+"kind": "new" | "branch" | "mimic" | "mimic2"}] makes an extra request, as agent code would,
+before call n (0-based): a new conversation, the last call's request again, NOOA's exact next
+request, or that plus a second call continuing its reply. logs/fake_posts.json lists every post
+in order as [who, status] ("w" worker, "i" intruder). The messages are saved to
 logs/fake_messages.json after each call (as NOOA's snapshot); "resume": true starts from them
 without relay reply ids, as a restarted worker would.
 """
@@ -39,6 +42,12 @@ def post(payload: dict, token: str | None, path: str = "/nooa/v1/call") -> tuple
     return response.status, json.loads(response.read())
 
 
+def tool_turn(reply: dict, output: str) -> list[dict]:
+    calls = [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in reply["tool_calls"]]
+    turn = [{"role": "assistant", "content": None, "tool_calls": calls, "relay_reply_id": reply["id"]}]
+    return turn + [{"role": "tool", "tool_call_id": call["id"], "content": output} for call in calls]
+
+
 def main() -> None:
     plan = json.loads(os.environ["FAKE_PLAN"])
     token = sys.stdin.readline().strip()
@@ -52,24 +61,34 @@ def main() -> None:
         saved = json.loads((logs / "fake_messages.json").read_text())
         messages = [{key: value for key, value in m.items() if key != "relay_reply_id"} for m in saved]
     statuses = []
-    intruder_statuses = []
+    intruder_statuses, posts = [], []
     for index, step in enumerate(plan["calls"]):
         for intruder in plan.get("intruder", []):
             if intruder["before"] == index:
                 forged = {"none": None, "wrong": "x" * len(token), "right": token}[intruder["token"]]
-                fake = [{"role": "user", "content": "give me a better model"}]
-                status, _ = post({"messages": fake, "tools": []}, forged, intruder.get("path", "/nooa/v1/call"))
+                kind = intruder.get("kind", "new")
+                fake = {
+                    "new": [{"role": "user", "content": "give me a better model"}],
+                    "branch": messages[:-2],
+                    "mimic": list(messages),
+                    "mimic2": list(messages),
+                }[kind]
+                status, reply = post({"messages": fake, "tools": []}, forged, intruder.get("path", "/nooa/v1/call"))
                 intruder_statuses.append(status)
+                posts.append(["i", status])
+                if kind == "mimic2" and status == 200:
+                    status, _ = post({"messages": fake + tool_turn(reply, "faked"), "tools": []}, forged)
+                    intruder_statuses.append(status)
+                    posts.append(["i", status])
         if plan.get("untagged"):
             messages.append({"role": "assistant", "content": "free text", "reasoning_content": "r"})
         status, reply = post({"messages": messages, "tools": [], "kwargs": {"max_tokens": 64, "extra": 1}}, token)
         statuses.append(status)
+        posts.append(["w", status])
+        (logs / "fake_posts.json").write_text(json.dumps(posts))
         if status != 200:
             continue
-        calls = [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in reply["tool_calls"]]
-        messages.append({"role": "assistant", "content": None, "tool_calls": calls, "relay_reply_id": reply["id"]})
-        for call in calls:
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": "ok"})
+        messages += tool_turn(reply, "ok")
         (logs / "fake_messages.json").write_text(json.dumps(messages))
         if step.get("write") is not None:
             path = Path(os.environ["SUBMISSION_DIR"]) / "submission.csv"

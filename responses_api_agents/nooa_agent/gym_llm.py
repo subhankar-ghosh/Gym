@@ -307,6 +307,99 @@ class AppendOnlyHistory:
         self._conversations.append(_Conversation(projection.items + output, instructions, tools))
 
 
+@dataclass(slots=True)
+class _ChainNode:
+    response: NeMoGymResponse
+    conversation: list[dict[str, Any]]  # the request's items as NOOA built them, then the exact reply
+    anchor: int = -1  # a candidate: index in StrictChain.committed of the call it extends (-1: none)
+
+    def next_turn(self, items: list[dict[str, Any]]) -> bool:
+        """``items`` extend this call's request and exact reply with the reply's observation."""
+        new = _new_items(self.conversation, items)
+        if new is None or assistant_fingerprint(new):
+            return False
+        ids = {item.call_id for item in self.response.output if isinstance(item, NeMoGymResponseFunctionToolCall)}
+        if not ids:
+            return bool(new)  # a text reply: NOOA appends a message before its next turn
+        return ids <= {item.get("call_id") for item in new if item.get("type") == "function_call_output"}
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "response": self.response.model_dump(mode="json"),
+            "conversation": self.conversation,
+            "anchor": self.anchor,
+        }
+
+    @classmethod
+    def from_json(cls, value: dict[str, Any]) -> "_ChainNode":
+        return cls(NeMoGymResponse.model_validate(value["response"]), value["conversation"], value["anchor"])
+
+
+class StrictChain:
+    """RL mode: train on one chain of calls per episode, at most one call per NOOA turn.
+
+    NOOA's main loop is sequential: call, run the reply's tool (a cell), then the next call,
+    whose request is the previous request plus the exact reply plus the tool's output (the
+    observation). Code in a cell runs inside the worker and can call the model too, so a single
+    call does not show who made it; what NOOA continues does. Each call is matched against the
+    request items as NOOA built them:
+
+    - A call that extends a committed call (the tip, or one of the ``KEEP`` before it) with its
+      observation is a candidate for the open turn. Two or more candidates mean more than one
+      call in the turn.
+    - A call that extends a candidate with that candidate's observation shows which candidate
+      NOOA continued: that one is committed (trained; windows record it) and the others are
+      dropped (``relay_call_offchain``, not trained). If the winner extends an earlier committed
+      call, the calls committed after that one were a branch NOOA did not continue: the chain
+      switches back (they were already recorded, so they stay trained).
+    - Any other call (a new conversation, an edited history, a call without the observation) is
+      served but never trained (``relay_call_offchain``). A changed instructions or tools block
+      is allowed on a turn call (NOOA's own fragment roots).
+    - Mid-episode (resume) a single candidate on the tip is committed; at the end the same, and
+      every other open call is dropped.
+
+    A cell call that copies NOOA's next request exactly is only a candidate: NOOA continues its
+    own reply, not the copy's.
+    """
+
+    KEEP = 4
+
+    def __init__(self) -> None:
+        self.committed: list[_ChainNode] = []  # the last KEEP committed calls; the tip is last
+        self.candidates: list[_ChainNode] = []
+
+    def classify(self, items: list[dict[str, Any]]) -> tuple[_ChainNode | None, int | None]:
+        """(the candidate this call continues, None) or (None, anchor of a new candidate); both None: off chain."""
+        for candidate in self.candidates:
+            if candidate.next_turn(items):
+                return candidate, None
+        if not self.committed:
+            return None, (-1 if not self.candidates else None)
+        for index in range(len(self.committed) - 1, -1, -1):
+            if self.committed[index].next_turn(items):
+                return None, index
+        return None, None
+
+    def commit(self, winner: _ChainNode) -> tuple[list[_ChainNode], list[_ChainNode]]:
+        """Commit ``winner``; returns (abandoned committed calls, dropped candidates)."""
+        abandoned = self.committed[winner.anchor + 1 :]
+        dropped = [candidate for candidate in self.candidates if candidate is not winner]
+        winner.anchor = -1
+        self.committed = [*self.committed[: len(self.committed) - len(abandoned)], winner][-self.KEEP :]
+        self.candidates = []
+        return abandoned, dropped
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "committed": [node.to_json() for node in self.committed],
+            "candidates": [candidate.to_json() for candidate in self.candidates],
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.committed = [_ChainNode.from_json(node) for node in state["committed"]]
+        self.candidates = [_ChainNode.from_json(candidate) for candidate in state["candidates"]]
+
+
 def _responses_tool_schema(tool: Tool) -> dict[str, Any]:
     schema = tool.get_parameter_schema(strict=True)
     return {
@@ -388,6 +481,10 @@ class GymResponsesLLM(UnifiedLLM):
         if append_only is None:
             append_only = f"/{TOKEN_CAPTURE_PATH_SEGMENT}/" in model_url_path
         self._history = AppendOnlyHistory() if append_only else None
+        # RL mode (windows): only one strict chain of calls is trained; see StrictChain.
+        self._chain = StrictChain() if windows is not None else None
+        if windows is not None:
+            windows.add_settle_hook(self.settle_chain)
         self._calls = 0
         self._lock = asyncio.Lock()
 
@@ -397,12 +494,48 @@ class GymResponsesLLM(UnifiedLLM):
 
     def resume_state(self) -> dict[str, Any]:
         """Call count and append-only history; with ``load_resume_state`` a later process continues the chain."""
-        return {"calls": self._calls, "history": None if self._history is None else self._history.state_dict()}
+        return {
+            "calls": self._calls,
+            "history": None if self._history is None else self._history.state_dict(),
+            "chain": None if self._chain is None else self._chain.state_dict(),
+        }
 
     def load_resume_state(self, state: dict[str, Any]) -> None:
         self._calls = int(state["calls"])
         if self._history is not None and state.get("history") is not None:
             self._history.load_state_dict(state["history"])
+        if self._chain is not None and state.get("chain") is not None:
+            self._chain.load_state_dict(state["chain"])
+
+    def _offchain(self, detail: str) -> None:
+        self._state.gaps.append(ObservationGap(code="relay_call_offchain", detail=detail))
+
+    def _commit(self, winner: _ChainNode) -> None:
+        """The candidate NOOA continued is trained; the turn's other calls are not."""
+        abandoned, dropped = self._chain.commit(winner)
+        if abandoned:
+            self._offchain(
+                f"Response {winner.response.id} extends an earlier call: the chain switched back. The calls "
+                f"{[node.response.id for node in abandoned]} after it were a branch NOOA did not continue "
+                "(already recorded, so trained)."
+            )
+        self._windows.record_call(winner.response)
+        for node in dropped:
+            self._offchain(f"Response {node.response.id}: another call of its turn was continued; it is not trained.")
+
+    def settle_chain(self, final: bool) -> None:
+        """Record the open turn's call: before a resume re-grade (``final`` False) and at the end.
+
+        Only a single candidate on the tip is committed. At the end, every other open call is dropped.
+        """
+        tip = len(self._chain.committed) - 1
+        on_tip = [candidate for candidate in self._chain.candidates if candidate.anchor == tip]
+        if len(on_tip) == 1 and (final or len(self._chain.candidates) == 1):
+            self._commit(on_tip[0])
+        elif final and self._chain.candidates:
+            for node in self._chain.candidates:
+                self._offchain(f"Response {node.response.id}: the episode ended with its turn undecided; not trained.")
+            self._chain.candidates = []
 
     def call(
         self,
@@ -430,14 +563,24 @@ class GymResponsesLLM(UnifiedLLM):
         output_model: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        if self._windows is not None:
+        input_items, instructions = _responses_input(messages, gaps=self._state.gaps)
+        tool_schemas = [_responses_tool_schema(tool) for tool in tools or []]
+        anchor = None
+        new_turn = self._windows is not None
+        if self._chain is not None:
+            winner, anchor = self._chain.classify(input_items)
+            if winner is not None:
+                self._commit(winner)
+                anchor = len(self._chain.committed) - 1
+            new_turn = winner is not None or anchor == -1  # the first call, or NOOA's next turn
+        if new_turn:
             # The previous turn's tools have run: close a window if they changed the file.
             await self._windows.before_call()
         self._state.charge()
         self._calls += 1
-
-        input_items, instructions = _responses_input(messages, gaps=self._state.gaps)
-        tool_schemas = [_responses_tool_schema(tool) for tool in tools or []]
+        if self._chain is not None and anchor is None:
+            self._offchain(f"Policy call {self._calls} continues no call of the chain; it is served, not trained.")
+        raw_items = input_items
         projection = None
         if self._history is not None:
             projection = self._history.project(input_items, instructions, tool_schemas)
@@ -527,7 +670,11 @@ class GymResponsesLLM(UnifiedLLM):
                         detail=f"Policy call {self._calls} started a new token chain: {projection.fragment_reason}.",
                     )
                 )
-        if self._windows is not None:
+        if self._chain is not None:
+            if anchor is not None:
+                conversation = raw_items + [_dump(item) for item in response.output]
+                self._chain.candidates.append(_ChainNode(response, conversation, anchor))
+        elif self._windows is not None:
             self._windows.record_call(response)
         self._cookies.update({name: morsel.value for name, morsel in http_response.cookies.items()})
 

@@ -29,7 +29,7 @@ import math
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from nemo_gym.openai_utils import NeMoGymResponse
 from nemo_gym.server_utils import ServerClient, get_response_json, raise_for_status
@@ -122,6 +122,7 @@ class ClosedWindow:
     first_call_id: str | None
     last_call_id: str | None
     final: bool = False
+    call_ids: list[str] = field(default_factory=list)  # the window's trained calls, in order
 
     @property
     def masked(self) -> bool:
@@ -132,6 +133,7 @@ class ClosedWindow:
             "index": self.index,
             "first_call_id": self.first_call_id,
             "last_call_id": self.last_call_id,
+            "call_ids": self.call_ids,
             "first_turn": self.window.first_turn,
             "last_turn": self.window.last_turn,
             "value": self.window.value,
@@ -185,6 +187,14 @@ class WindowRecorder:
         self._suspended_at: float | None = None
         # The episode's asyncio.timeout, pushed back by the time spent suspended.
         self.episode_timeout: asyncio.Timeout | None = None
+        self._settle_hooks: list[Callable[[bool], None]] = []
+
+    def add_settle_hook(self, hook: Callable[[bool], None]) -> None:
+        """Run as ``hook(final)`` at the start of ``resume()`` (False) and ``close()`` (True).
+
+        The LLM records its open turn's call there (see ``gym_llm.StrictChain``).
+        """
+        self._settle_hooks.append(hook)
 
     @property
     def call_ids(self) -> list[str]:
@@ -229,6 +239,8 @@ class WindowRecorder:
         if self._suspended_at is None:
             return
         paused, self._suspended_at = time.monotonic() - self._suspended_at, None
+        for hook in self._settle_hooks:
+            hook(False)
         file_hash, grade = await self._observe(regrade=True)
         value = NO_CREDIT if file_hash is None else (None if grade is None else file_value(grade))
         cutter = self.cutter
@@ -246,6 +258,8 @@ class WindowRecorder:
 
     async def close(self) -> list[ClosedWindow]:
         """Grade the current file and close the open window(s); the caller emits them."""
+        for hook in self._settle_hooks:
+            hook(True)
         last_turn = len(self.responses) - 1
         closed, self._held = self._held, []
         if last_turn >= 0 and (window := await self._check(last_turn)) is not None:
@@ -266,6 +280,7 @@ class WindowRecorder:
             window=window,
             first_call_id=ids[window.first_turn] if window.first_turn < len(ids) else None,
             last_call_id=ids[window.last_turn] if 0 <= window.last_turn < len(ids) else None,
+            call_ids=ids[window.first_turn : window.last_turn + 1],
         )
         self.windows.append(closed)
         return closed

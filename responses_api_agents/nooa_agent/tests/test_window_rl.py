@@ -117,7 +117,8 @@ async def test_policy_call_budget_grades_the_file_and_keeps_the_reward() -> None
     result = await poll(agent, "budget-episode")
 
     assert_graded_final(result, "policy_budget_exceeded")
-    assert result.model_extra["ng_window"]["last_call_id"] == "response-2"
+    # BudgetAgent's calls are separate conversations: only the first is on the trained chain.
+    assert result.model_extra["ng_window"]["last_call_id"] == "response-1"
 
 
 @pytest.mark.asyncio

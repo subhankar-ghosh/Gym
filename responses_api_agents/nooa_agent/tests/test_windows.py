@@ -34,6 +34,16 @@ from responses_api_agents.nooa_agent.windows import (
 )
 
 
+_HISTORIES: dict[int, list] = {}
+
+
+async def solve(llm: GymResponsesLLM) -> None:
+    """One NOOA turn: the task, then every earlier reply and its tool's output (one strict chain)."""
+    messages = _HISTORIES.setdefault(id(llm), [{"role": "user", "content": "solve"}])
+    reply = await llm.acall(list(messages))
+    messages += [reply, *({"role": "tool", "tool_call_id": call.id, "content": "ok"} for call in reply.tool_calls)]
+
+
 def credit(q: float) -> Grade:
     return Grade("credit", q)
 
@@ -161,7 +171,7 @@ async def test_three_file_changes_give_three_windows_with_their_last_calls() -> 
     # The tools of calls 2, 4 and 6 write the file; call 6 is the last, so close() finds "c".
     llm, recorder, emitted = llm_with_windows(resources, {2: "a", 4: "b", 6: "c"})
     for _ in range(6):
-        await llm.acall([{"role": "user", "content": "solve"}])
+        await solve(llm)
     closed = await recorder.close()
 
     windows = emitted + closed
@@ -182,7 +192,7 @@ async def test_unchanged_tail_closes_with_zero_reward() -> None:
     resources = FakeResources({"a": 0.5})
     llm, recorder, emitted = llm_with_windows(resources, {1: "a"})
     for _ in range(3):
-        await llm.acall([{"role": "user", "content": "solve"}])
+        await solve(llm)
     closed = await recorder.close()
     assert [(w.first_call_id, w.last_call_id, w.window.reward) for w in emitted + closed] == [
         ("response-1", "response-1", pytest.approx(0.7)),
@@ -194,9 +204,9 @@ async def test_unchanged_tail_closes_with_zero_reward() -> None:
 async def test_unavailable_resources_mask_the_window() -> None:
     resources = FakeResources({"a": 0.5})
     llm, recorder, emitted = llm_with_windows(resources, {1: "a"})
-    await llm.acall([{"role": "user", "content": "solve"}])
+    await solve(llm)
     resources.fail = True
-    await llm.acall([{"role": "user", "content": "solve"}])
+    await solve(llm)
     resources.fail = False
     closed = await recorder.close()
     assert [w.masked for w in emitted] == [True]

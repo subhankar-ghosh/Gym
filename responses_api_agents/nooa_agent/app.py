@@ -157,6 +157,7 @@ def _end_marker_window(record: dict[str, Any], index: int) -> dict[str, Any]:
             "index": index,
             "first_call_id": None,
             "last_call_id": None,
+            "call_ids": [],
             "first_turn": None,
             "last_turn": None,
             "value": None,

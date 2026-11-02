@@ -22,11 +22,7 @@ from fastapi import HTTPException
 
 from responses_api_agents.nooa_agent.app import _Episode
 from responses_api_agents.nooa_agent.tests.test_window_rl import poll, window_agent
-from responses_api_agents.nooa_agent.tests.test_windows import FakeResources, llm_with_windows, rounded
-
-
-async def solve(llm) -> None:
-    await llm.acall([{"role": "user", "content": "solve"}])
+from responses_api_agents.nooa_agent.tests.test_windows import FakeResources, llm_with_windows, rounded, solve
 
 
 @pytest.mark.asyncio
@@ -118,11 +114,11 @@ async def test_registry_saves_the_cutter_after_every_turn(tmp_path: Path) -> Non
         save(state)
 
     agent.registry.save = recording_save
-    await asyncio.wait_for(poll(agent, "turns"), 5)
-    await asyncio.wait_for(agent.episodes["turns"].task, 5)
-    # One save per policy call, before any window of the episode is final.
-    for calls in (1, 2, 3):
-        assert [f"response-{n}" for n in range(1, calls + 1)] in saved_call_ids
+    result = await asyncio.wait_for(poll(agent, "turns"), 5)
+    # BudgetAgent's 2nd and 3rd calls are separate conversations, off the trained chain:
+    # the chain has one call, saved before its (final) window.
+    assert result.model_extra["ng_window"]["final"]
+    assert ["response-1"] in saved_call_ids and ["response-1", "response-2"] not in saved_call_ids
     assert "cutter" in agent.registry.load("turns")
 
 

@@ -74,10 +74,23 @@ worker process (`sandbox/worker.py`, the NOOA image's interpreter), started by `
   restarted worker's echoed turns are matched by fingerprint, so its first call extends the last saved
   call exactly. Not done yet: the server still ends an episode it finds unfinished at startup
   (`agent_restarted`); restarting it from this state is the trainer-side resume (plan step 11).
-- Residual risk: NOOA runs its Python cells inside the worker process (NOOA calls its restrictions a
-  guardrail, not a boundary). A cell can read the token or call the worker's LLM client, and the relay
-  cannot tell such a call from NOOA's own. Those calls go through and are trained on. Closing this needs
-  NOOA to run cells out of process.
+- One strict chain per episode (RL mode, `gym_llm.StrictChain`). NOOA runs its Python cells inside the worker
+  (NOOA calls its restrictions a guardrail, not a boundary), so a cell can read the token or call the
+  worker's LLM client. Such calls are served but not trained (gap `relay_call_offchain`, no penalty):
+  - A turn is: the previous request, its exact reply, then that reply's tool output. Calls that extend the
+    last committed call with its output are candidates of the open turn. The candidate that NOOA's next call
+    continues is trained; the turn's other calls are not. A copy of NOOA's exact next request is therefore
+    dropped, because NOOA continues its own reply.
+  - Other calls (a new conversation, an edited history, a call without the tool output) are not trained.
+    NOOA's own fragment roots are sent as before. A changed instructions or tools block on a turn stays on
+    the chain; a nested method's new conversation is served but not trained.
+  - A turn still undecided at the episode end (2+ calls) trains none of them.
+  - Each window lists its trained calls in `ng_window.call_ids`; the trainer must train only those.
+  - Residual risk: a cell that fakes two turns in a row (a copy of NOOA's next call, then a call continuing
+    the copy with a made-up tool output) gets the copy committed before NOOA's call arrives. Once NOOA
+    continues its own call, the chain switches back, but the copy stays trained (one call per attempt;
+    each costs policy budget). A cell that also edits NOOA's own message history so NOOA continues the
+    cell's call cannot be told apart from NOOA. Closing this fully needs NOOA to run cells out of process.
 - `leak_preflight.py` runs in the sandbox before the first model call; a failure ends the episode masked.
   It checks the own run root (siblings hidden), the data dir and GPU queue as allowed, and denies the hide
   paths, the resources server's private bank (seed `hide_paths`), `/proc/1/{root,environ}` and the

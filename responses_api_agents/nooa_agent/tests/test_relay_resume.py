@@ -30,6 +30,7 @@ from responses_api_agents.nooa_agent.config import NOOASandboxConfig
 from responses_api_agents.nooa_agent.runner import NOOARunRequest
 from responses_api_agents.nooa_agent.sandbox_runner import SandboxedNOOARunner
 from responses_api_agents.nooa_agent.tests.test_sandbox_runner import FAKE_WORKER, all_windows, sandboxed_agent
+from responses_api_agents.nooa_agent.tests.test_strict_chain import FakeWindows
 from responses_api_agents.nooa_agent.tests.test_token_capture_chain import (
     CAPTURE_PATH,
     ROLLOUT,
@@ -42,7 +43,7 @@ from responses_api_agents.nooa_agent.tests.test_token_capture_chain import (
 
 async def run_segments(
     tmp_path: Path, monkeypatch, *, keep_state: bool
-) -> tuple[FakeEngine, dict, list[dict], list[Any]]:
+) -> tuple[FakeEngine, dict, list[dict], list[Any], list]:
     """Segment 1: 3 calls, then the worker exits. Segment 2: a new relay and worker, 2 calls."""
     engine = FakeEngine(turns=50)
     app, ledger = _gate(tmp_path, engine)
@@ -55,12 +56,14 @@ async def run_segments(
     monkeypatch.setattr(SandboxedNOOARunner, "command", lambda self, seed: [sys.executable, str(FAKE_WORKER)])
     sent: list[dict] = []
     results = []
+    windows = [FakeWindows(), FakeWindows()]  # RL mode: the strict chain is on
     with TestClient(app) as client:
 
         async def post(*, server_name: str, url_path: str, json: Any, cookies=None, headers=None, **_: Any):
             body = json.model_dump(mode="json", exclude_unset=True)
             sent.append({"body": body, "headers": dict(headers or {})})
             response = await asyncio.to_thread(client.post, url_path, json=body, headers=headers or {})
+            sent[-1]["response_id"] = response.json().get("id")
             return _Response(response.status_code, response.content)
 
         server_client = MagicMock()
@@ -87,17 +90,18 @@ async def run_segments(
                         rollout_id=ROLLOUT,
                         seed=seed,
                         resume_state_path=str(path),
+                        windows=windows[segment],
                     )
                 )
             )
     manifest = await ledger.manifest(ROLLOUT)
     await ledger.close()
-    return engine, manifest, sent, results
+    return engine, manifest, sent, results, windows
 
 
 @pytest.mark.asyncio
 async def test_resumed_episode_extends_the_saved_chain_exactly(tmp_path, monkeypatch) -> None:
-    engine, manifest, sent, (first, second) = await run_segments(tmp_path, monkeypatch, keep_state=True)
+    engine, manifest, sent, (first, second), windows = await run_segments(tmp_path, monkeypatch, keep_state=True)
 
     assert first.termination_reason == "worker_exited"
     # The policy budget (4) carries over: the resumed worker's 2nd call is the 5th.
@@ -114,6 +118,12 @@ async def test_resumed_episode_extends_the_saved_chain_exactly(tmp_path, monkeyp
         assert previous["body"]["input"] == current["body"]["input"][: len(previous["body"]["input"])]
     assert all(FRAGMENT_ROOT_HEADER not in entry["headers"] for entry in sent)
     assert not [gap for gap in second.episode.observations.gaps if gap.code == "relay_assistant_turn_unmatched"]
+    # The strict chain carries over: call 3 (open when segment 1 ended) is committed when the
+    # resumed worker continues it, and no call is off the chain.
+    served = [entry["response_id"] for entry in sent]
+    assert windows[0].recorded == served[:2]  # call 3 was still open when segment 1 ended
+    assert windows[1].close() == served[2:] and len(served) == 4
+    assert not [gap for gap in second.episode.observations.gaps if gap.code == "relay_call_offchain"]
     # The state lives in the trusted dir, outside the workspace.
     assert (tmp_path / "registry" / "relay" / "e1-0.json").is_file()
 
@@ -121,7 +131,7 @@ async def test_resumed_episode_extends_the_saved_chain_exactly(tmp_path, monkeyp
 @pytest.mark.asyncio
 async def test_without_saved_state_the_resumed_call_is_not_linked(tmp_path, monkeypatch) -> None:
     # Control: a fresh relay cannot replay the old replies, so the chain breaks at the resume.
-    _engine, manifest, sent, (_first, second) = await run_segments(tmp_path, monkeypatch, keep_state=False)
+    _engine, manifest, sent, (_first, second), _windows = await run_segments(tmp_path, monkeypatch, keep_state=False)
     linked = {record["parent_call_id"] for record in manifest["records"]}
     assert len(sent) == 5 and sent[3]["body"]["input"][: len(sent[2]["body"]["input"])] != sent[2]["body"]["input"]
     assert manifest["failures"] or len(linked - {None}) < len(manifest["records"]) - 1
