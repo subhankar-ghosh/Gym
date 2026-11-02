@@ -59,3 +59,20 @@ class TestServerLaunchCommand:
         assert f"source {shlex.quote(str(expected_venv / 'bin' / 'activate'))}" in setup_lines[0]
         assert NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME not in command
         assert NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME not in command
+
+
+def test_configured_servers_skip_external() -> None:
+    """A server marked `external: true` is started elsewhere, so `gym env start` does not spawn it."""
+    from omegaconf import OmegaConf
+
+    from nemo_gym.cli.env import _configured_servers
+
+    config = OmegaConf.create(
+        {
+            "local_model": {"responses_api_models": {"vllm_model": {"entrypoint": "app.py"}}},
+            "remote_agent": {
+                "responses_api_agents": {"nooa_agent": {"entrypoint": "app.py", "external": True}}
+            },
+        }
+    )
+    assert [server.top_level_path for server in _configured_servers(config)] == ["local_model"]
