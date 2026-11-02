@@ -65,6 +65,11 @@ if TYPE_CHECKING:
 # response under ``NG_COMMIT_COORDS_FIELD``.
 NG_CAPTURE_FIELD = "ng_capture"
 NG_COMMIT_COORDS_FIELD = "ng_commit_coords"
+# Request header a harness sets when its request does not extend the previous call
+# (the harness rewrote its history). Its value is the reason. With external staging
+# the call is then admitted as a new ``text`` root (a fragment root) instead of being
+# resolved against a parent or poisoned as an unresolved continuation.
+FRAGMENT_ROOT_HEADER = "x-nemo-gym-capture-fragment-root"
 
 
 @dataclass
@@ -117,6 +122,9 @@ class CaptureContext:
     # A normal worker completion was received, even if its acknowledgement is
     # missing. Synthetic guard/overflow completions leave this false.
     external_worker_response_seen: bool = False
+    # Set from ``FRAGMENT_ROOT_HEADER``: the harness declares that this request
+    # does not extend any earlier call. External staging admits it as a text root.
+    fragment_root_reason: str | None = None
 
     @property
     def parent_call_id(self) -> str | None:
@@ -133,7 +141,7 @@ _CAPTURE_CONTEXT: ContextVar[CaptureContext | None] = ContextVar("nemo_gym_captu
 
 # Worker-level health counters are logged periodically.
 _STATS_LOCK = threading.Lock()
-_RESOLUTION_COUNTS = {"root": 0, "resolved": 0, "unresolved": 0}
+_RESOLUTION_COUNTS = {"root": 0, "resolved": 0, "unresolved": 0, "fragment_root": 0}
 _CAPTURE_FAILURES = [0]
 _RESOLVER_UNAVAILABLE_NOTED = [False]
 
@@ -256,6 +264,33 @@ async def resolve_parent(request_messages: list | None) -> None:
     # Deferred: staging.records pulls in the digest module.
     from nemo_gym.token_id_capture.staging.records import CaptureAdmission
 
+    if context.fragment_root_reason is not None:
+        # The harness declared a history break. Never splice a parent's tokens
+        # into a request that does not extend it; start a new root instead.
+        try:
+            await ledger.has_rows(context.rollout_id)
+        except RolloutRetiredError:
+            logger.warning(
+                "Model call %s of rollout %s arrived after the rollout was retired; its tokens are not captured.",
+                context.model_call_id,
+                context.rollout_id,
+            )
+            return
+        logger.warning(
+            "Model call %s of rollout %s starts a fragment root: %s",
+            context.model_call_id,
+            context.rollout_id,
+            context.fragment_root_reason,
+        )
+        _count_resolution("fragment_root")
+        context.parent_staging_chain = []
+        context.parent_chain_hash = ""
+        context.capture_admission = CaptureAdmission(
+            rollout_id=context.rollout_id,
+            model_call_id=context.model_call_id,
+            mode="text",
+        )
+        return
     match = context.parent_resolution.match if context.parent_resolution is not None else None
     if match is not None:
         # A legacy external parent row without a chain hash cannot anchor a

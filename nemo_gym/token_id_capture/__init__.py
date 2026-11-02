@@ -91,6 +91,7 @@ from nemo_gym.token_id_capture.records import (
     stamp_lineage,
 )
 from nemo_gym.token_id_capture.sink import (
+    FRAGMENT_ROOT_HEADER,
     NG_CAPTURE_FIELD,
     NG_COMMIT_COORDS_FIELD,
     CaptureContext,
@@ -112,6 +113,7 @@ from nemo_gym.token_id_capture.store import TokenCaptureStore, make_token_store,
 
 
 __all__ = [
+    "FRAGMENT_ROOT_HEADER",
     "Chain",
     "TokenIdCaptureConfig",
     "TokenEntry",
