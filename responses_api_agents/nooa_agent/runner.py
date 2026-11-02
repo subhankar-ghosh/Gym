@@ -55,6 +55,8 @@ class NOOARunRequest:
     windows: WindowRecorder | None = None
     # The resources server's /seed_session reply (sandboxed mode reads the workspace from it).
     seed: dict[str, Any] = field(default_factory=dict)
+    # Sandboxed mode: the relay's resume state (a trusted path, hidden from the sandbox).
+    resume_state_path: str | None = None
 
 
 @dataclass(slots=True)

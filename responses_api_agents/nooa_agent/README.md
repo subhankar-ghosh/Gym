@@ -68,6 +68,12 @@ worker process (`sandbox/worker.py`, the NOOA image's interpreter), started by `
   `/proc` files. Refused requests never reach the model, so they are never trained on. No token or another
   path: recorded (gap `relay_call_denied`), no penalty. Wrong token: gap `relay_call_forged`, and the open
   window gets the cheat penalty (later windows masked).
+- Resume state: with `episode_registry_dir`, the relay saves after every call the policy-call count,
+  `GymResponsesLLM`'s append-only history and its stored replies to `<registry>/relay/<episode>.json`
+  (hidden from every sandbox). A relay started on the same file continues the token chain: the
+  restarted worker's echoed turns are matched by fingerprint, so its first call extends the last saved
+  call exactly. Not done yet: the server still ends an episode it finds unfinished at startup
+  (`agent_restarted`); restarting it from this state is the trainer-side resume (plan step 11).
 - Residual risk: NOOA runs its Python cells inside the worker process (NOOA calls its restrictions a
   guardrail, not a boundary). A cell can read the token or call the worker's LLM client, and the relay
   cannot tell such a call from NOOA's own. Those calls go through and are trained on. Closing this needs

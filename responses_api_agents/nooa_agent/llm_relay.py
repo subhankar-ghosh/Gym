@@ -30,11 +30,19 @@ which the worker got on stdin (``sandbox/relay_secret.py``). Any other request i
 never reaches the model, so it is never in the trajectory. A call without the token, or a
 request to another path, is recorded but not penalized (it may be a harmless probe). A call
 with a wrong token is a deliberate forgery: the open window is flagged as a cheat attempt.
+
+Resume: with ``state_path`` (a trusted dir, hidden from the sandbox) the relay saves, after
+every call, the policy-call count, ``GymResponsesLLM``'s append-only history and its stored
+replies. A relay started later on the same path loads them, so the restarted worker's first
+call extends the saved chain exactly instead of starting a fragment root. The new worker no
+longer knows the relay reply ids, so echoed assistant turns are also matched by fingerprint
+(as the worker computes it: tool-call ids, else text and reasoning).
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -45,6 +53,7 @@ from uuid import uuid4
 
 import aiohttp
 from aiohttp import web
+from nooa.unifiedllm import LLMResponse
 from pydantic import BaseModel, ConfigDict
 
 from nemo_gym.openai_utils import NeMoGymResponse
@@ -112,6 +121,15 @@ def _output_model(spec: dict[str, Any]) -> type[BaseModel]:
     return RelayOutput
 
 
+def _fingerprint(message: dict[str, Any]) -> str:
+    """Same as ``sandbox/worker.py``: an echoed assistant turn's tool-call ids, else its text and reasoning."""
+    calls = message.get("tool_calls") or []
+    if calls:
+        return "tc:" + ",".join(str(call.get("id")) for call in calls)
+    text = json.dumps([message.get("content") or "", message.get("reasoning_content") or ""])
+    return "tx:" + hashlib.sha256(text.encode()).hexdigest()
+
+
 def _text(content: Any) -> Any:
     """Chat content parts -> one string, joined as vLLM joins text parts."""
     if isinstance(content, list):
@@ -141,12 +159,16 @@ class LLMRelay:
         socket_path: str,
         token: str,
         windows: WindowRecorder | None = None,
+        state_path: str | None = None,
     ) -> None:
         self._llm = llm
         self._state = state
         self.socket_path = socket_path
         self._token = token.encode()
         self._windows = windows
+        self._state_path = state_path
+        self._fingerprints: dict[str, str] = {}  # echo fingerprint -> relay reply id
+        self.resumed = False
         # Refused requests: no token or another path (not penalized), wrong token (cheat).
         self.denied_calls = 0
         self.forged_calls = 0
@@ -156,7 +178,41 @@ class LLMRelay:
         self.terminal_error: BaseException | None = None
         self.unmatched_assistant_turns = 0
 
+    def _save(self) -> None:
+        replies = {
+            reply_id: response.raw_response.model_dump(mode="json")
+            for reply_id, response in self._replies.items()
+            if isinstance(response.raw_response, NeMoGymResponse)
+        }
+        state = {
+            "used": self._state.used,
+            "llm": self._llm.resume_state(),
+            "replies": replies,
+            "fingerprints": self._fingerprints,
+        }
+        tmp = f"{self._state_path}.tmp"
+        with open(tmp, "w") as stream:
+            json.dump(state, stream)
+        os.replace(tmp, self._state_path)
+
+    def _load(self) -> None:
+        with open(self._state_path) as stream:
+            state = json.load(stream)
+        self._state.used = int(state["used"])
+        self._llm.load_resume_state(state["llm"])
+        # Only raw_response is read when a stored reply is replayed (GymResponsesLLM._responses_input).
+        self._replies = {
+            reply_id: LLMResponse(
+                raw_response=NeMoGymResponse.model_validate(raw), content="", tool_calls=[], finish_reason="stop"
+            )
+            for reply_id, raw in state["replies"].items()
+        }
+        self._fingerprints = dict(state["fingerprints"])
+        self.resumed = True
+
     async def start(self) -> None:
+        if self._state_path is not None and os.path.exists(self._state_path):
+            self._load()
         app = web.Application(client_max_size=MAX_REQUEST_BYTES)
         app.router.add_get("/v1/models", self._models)
         app.router.add_post("/nooa/v1/call", self._handle_call)
@@ -225,6 +281,8 @@ class LLMRelay:
     def _message(self, message: dict[str, Any]) -> Any:
         reply_id = message.get("relay_reply_id")
         if message.get("role") == "assistant":
+            if reply_id not in self._replies:
+                reply_id = self._fingerprints.get(_fingerprint(message))
             if reply_id in self._replies:
                 return self._replies[reply_id]
             self.unmatched_assistant_turns += 1
@@ -253,7 +311,7 @@ class LLMRelay:
         if isinstance(content, BaseModel):
             content = content.model_dump_json()
         usage = raw.usage if isinstance(raw, NeMoGymResponse) else None
-        return {
+        reply = {
             "id": reply_id,
             "content": content or "",
             "reasoning": _reasoning_text(raw) if isinstance(raw, NeMoGymResponse) else None,
@@ -269,6 +327,24 @@ class LLMRelay:
                 else None
             ),
         }
+        # As the worker echoes it: content is empty when there are tool calls.
+        echo = {
+            "content": "" if reply["tool_calls"] else reply["content"],
+            "reasoning_content": reply["reasoning"],
+            "tool_calls": reply["tool_calls"],
+        }
+        self._fingerprints[_fingerprint(echo)] = reply_id
+        if self._state_path is not None:
+            try:
+                self._save()
+            except OSError as error:
+                # The call happened; failing it would make NOOA repeat it. A resume would then
+                # start a fragment root, which the gap explains.
+                LOGGER.warning("relay state not saved: %s", error)
+                self._state.gaps.append(
+                    ObservationGap(code="relay_state_not_saved", detail=f"{type(error).__name__}: {error}"[:500])
+                )
+        return reply
 
     async def _handle_call(self, request: web.Request) -> web.Response:
         if not self._authorized(request):

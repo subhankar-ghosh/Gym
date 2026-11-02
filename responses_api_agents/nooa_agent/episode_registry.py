@@ -40,6 +40,13 @@ class EpisodeRegistry:
         tmp.write_text(json.dumps(state))
         os.replace(tmp, path)
 
+    def resume_state_path(self, episode_id: str) -> str | None:
+        """Where the sandbox relay keeps the episode's model-call state (not a registry entry)."""
+        if self._directory is None:
+            return None
+        (self._directory / "relay").mkdir(exist_ok=True)
+        return str(self._directory / "relay" / f"{quote(episode_id, safe='')}.json")
+
     def load(self, episode_id: str) -> dict[str, Any] | None:
         if self._directory is None or not (path := self._path(episode_id)).is_file():
             return None

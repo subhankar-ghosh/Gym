@@ -69,6 +69,7 @@ class _RunContext:
     result: NOOARunResult | None = None
     windows: WindowRecorder | None = None
     seed: dict[str, Any] = field(default_factory=dict)
+    resume_state_path: str | None = None
 
 
 @dataclass(slots=True)
@@ -319,6 +320,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                     rollout_id=run_context.rollout_id,
                     windows=run_context.windows,
                     seed=run_context.seed,
+                    resume_state_path=run_context.resume_state_path,
                 )
             )
         if is_run_request:
@@ -415,6 +417,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         record: dict[str, Any],
         windows: WindowRecorder | None = None,
         on_seed: Callable[[dict[str, Any]], None] | None = None,
+        resume_state_path: str | None = None,
     ) -> NOOARunResult:
         """Seed the resources session (updating ``resource_cookies``) and run the episode."""
         seed = await self.server_client.post(
@@ -436,6 +439,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             resource_cookies=resource_cookies,
             windows=windows,
             seed=seed_info,
+            resume_state_path=resume_state_path,
             **_identity(body),
         )
         token = _RUN_CONTEXT.set(run_context)
@@ -602,7 +606,15 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         transient = False
         try:
             run_result = await self._seed_and_run(
-                request, dict(request.cookies), resource_cookies, body, record, recorder, save_seed
+                request,
+                dict(request.cookies),
+                resource_cookies,
+                body,
+                record,
+                recorder,
+                save_seed,
+                # In the registry dir, which every sandbox hides.
+                resume_state_path=self.registry.resume_state_path(state["episode_id"]),
             )
             reason, error = run_result.termination_reason, run_result.termination_error
         except _EpisodeTimeoutExceeded as timeout:

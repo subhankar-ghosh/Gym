@@ -288,6 +288,13 @@ class AppendOnlyHistory:
             reason = "history_rewritten" if edited else "new_conversation"
         return _Projection(list(items), None, reason)
 
+    def state_dict(self) -> list[dict[str, Any]]:
+        """JSON-able state, so a resumed episode keeps extending the same conversations."""
+        return [{"items": c.items, "instructions": c.instructions, "tools": c.tools} for c in self._conversations]
+
+    def load_state_dict(self, conversations: list[dict[str, Any]]) -> None:
+        self._conversations = [_Conversation(**conversation) for conversation in conversations]
+
     def commit(
         self,
         projection: _Projection,
@@ -387,6 +394,15 @@ class GymResponsesLLM(UnifiedLLM):
     @property
     def calls(self) -> int:
         return self._calls
+
+    def resume_state(self) -> dict[str, Any]:
+        """Call count and append-only history; with ``load_resume_state`` a later process continues the chain."""
+        return {"calls": self._calls, "history": None if self._history is None else self._history.state_dict()}
+
+    def load_resume_state(self, state: dict[str, Any]) -> None:
+        self._calls = int(state["calls"])
+        if self._history is not None and state.get("history") is not None:
+            self._history.load_state_dict(state["history"])
 
     def call(
         self,

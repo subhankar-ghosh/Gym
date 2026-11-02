@@ -205,6 +205,7 @@ class SandboxedNOOARunner:
             socket_path=str(Path(config.socket_dir) / f"{uuid4().hex[:16]}.sock"),
             token=token,
             windows=request.windows,
+            state_path=request.resume_state_path,
         )
 
         process: asyncio.subprocess.Process | None = None

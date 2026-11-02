@@ -7,7 +7,9 @@ FAKE_PLAN (JSON): {"exit": code before any call | null, "calls": [{"write": text
 submission/submission.csv. Each request echoes every earlier reply with its relay_reply_id,
 plus one untagged assistant turn when "untagged" is set. The relay token is read from stdin and
 sent on every call. "intruder": [{"before": n, "token": "none" | "wrong" | "right", "path": str}]
-makes an extra request, as agent code would, before call n (0-based).
+makes an extra request, as agent code would, before call n (0-based). The messages are saved to
+logs/fake_messages.json after each call (as NOOA's snapshot); "resume": true starts from them
+without relay reply ids, as a restarted worker would.
 """
 
 import http.client
@@ -46,6 +48,9 @@ def main() -> None:
     if plan.get("exit") is not None:
         sys.exit(plan["exit"])
     messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": [{"type": "text", "text": "task"}]}]
+    if plan.get("resume"):
+        saved = json.loads((logs / "fake_messages.json").read_text())
+        messages = [{key: value for key, value in m.items() if key != "relay_reply_id"} for m in saved]
     statuses = []
     intruder_statuses = []
     for index, step in enumerate(plan["calls"]):
@@ -65,6 +70,7 @@ def main() -> None:
         messages.append({"role": "assistant", "content": None, "tool_calls": calls, "relay_reply_id": reply["id"]})
         for call in calls:
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": "ok"})
+        (logs / "fake_messages.json").write_text(json.dumps(messages))
         if step.get("write") is not None:
             path = Path(os.environ["SUBMISSION_DIR"]) / "submission.csv"
             path.write_text(step["write"])
