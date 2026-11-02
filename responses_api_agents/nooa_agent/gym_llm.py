@@ -27,7 +27,7 @@ import aiohttp
 from nooa.unifiedllm import CacheBoundary, LLMResponse, Tool, ToolCall, UnifiedLLM
 from pydantic import BaseModel
 
-from nemo_gym.config_types import ModelServerRef
+from nemo_gym.config_types import TOKEN_CAPTURE_PATH_SEGMENT, ModelServerRef
 from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -36,6 +36,8 @@ from nemo_gym.openai_utils import (
 )
 from nemo_gym.rollout_observability import ModelCallRef, ObservationGap
 from nemo_gym.server_utils import ServerClient, get_response_json, raise_for_status
+from nemo_gym.token_id_capture import FRAGMENT_ROOT_HEADER
+from nemo_gym.token_id_capture.fingerprint import assistant_fingerprint
 from responses_api_agents.nooa_agent.windows import WindowRecorder
 
 
@@ -51,9 +53,21 @@ class InvalidPolicyOutputError(ValueError):
 _CONTEXT_FULL_RE = re.compile(r"prompt length|fills or exceeds|context length", re.IGNORECASE)
 
 
+class PolicyContextFull(RuntimeError):
+    """The append-only prompt no longer fits the model (model server 400).
+
+    The message avoids NOOA's context-window markers on purpose: NOOA would otherwise
+    archive history and retry, which rewrites the token chain. The episode ends instead.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__("policy prompt exceeds the model's token limit")
+        self.detail = detail
+
+
 def is_context_full_error(error: BaseException) -> bool:
     """A model-server 400 saying the prompt no longer fits the context window."""
-    return (
+    return isinstance(error, PolicyContextFull) or (
         isinstance(error, aiohttp.ClientResponseError)
         and error.status == 400
         and _CONTEXT_FULL_RE.search(error.message or "") is not None
@@ -71,6 +85,14 @@ class GymModelCall:
 
 
 @dataclass(slots=True)
+class FragmentRoot:
+    """A policy call that starts a new token chain because its request extends no earlier call."""
+
+    call_index: int
+    reason: str
+
+
+@dataclass(slots=True)
 class RolloutLLMState:
     """Gym-owned budget and exact model evidence shared by this rollout's clients."""
 
@@ -78,6 +100,7 @@ class RolloutLLMState:
     used: int = 0
     calls: list[GymModelCall] = field(default_factory=list)
     gaps: list[ObservationGap] = field(default_factory=list)
+    fragment_roots: list[FragmentRoot] = field(default_factory=list)
 
     def charge(self) -> None:
         # No await between check and increment: atomic for the async rollout task tree.
@@ -175,6 +198,104 @@ def _responses_input(
     return result, "\n\n".join(instructions) or None
 
 
+def _is_user_message(item: dict[str, Any]) -> bool:
+    return item.get("role") == "user" and item.get("type", "message") == "message"
+
+
+def _first_line(item: dict[str, Any]) -> str:
+    content = item.get("content")
+    text = content if isinstance(content, str) else json.dumps(content, sort_keys=True)
+    return text.split("\n", 1)[0]
+
+
+def _new_items(sent: list[dict[str, Any]], items: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Items to append to ``sent`` (a request plus its reply) so it carries everything new in ``items``.
+
+    ``items`` must contain ``sent`` in order, except user messages it dropped or moved.
+    Returns None when ``items`` drops or changes anything else. A moved user message that
+    is unchanged since it was last sent (same first line) is not sent again.
+    """
+    position = 0
+    moved: dict[str, dict[str, Any]] = {}
+    for item in sent:
+        if position < len(items) and items[position] == item:
+            position += 1
+        elif _is_user_message(item):
+            moved[_first_line(item)] = item
+        else:
+            return None
+    return [item for item in items[position:] if not (_is_user_message(item) and moved.get(_first_line(item)) == item)]
+
+
+@dataclass(slots=True)
+class _Conversation:
+    items: list[dict[str, Any]]  # the last request's input followed by its reply
+    instructions: str | None
+    tools: list[dict[str, Any]]
+
+
+@dataclass(slots=True)
+class _Projection:
+    items: list[dict[str, Any]]
+    conversation: _Conversation | None
+    fragment_reason: str | None = None
+
+
+class AppendOnlyHistory:
+    """Make each policy request extend an earlier request plus its exact reply.
+
+    Token capture links call n to call n-1 only when request n starts with request n-1
+    plus the reply. NOOA rebuilds its message list for every call: it moves dynamic user
+    blocks (``<context><state>``) to the end and may archive or edit history.
+
+    - A request continues the most recent conversation whose items it contains in order
+      (user messages it dropped or moved stay where they were sent) and whose
+      instructions and tools are unchanged. Its new items are appended; they must not
+      contain model output, which the capture gate could not link to this conversation.
+    - A request with no model output in it starts a new conversation (a normal root).
+    - Any other request is sent as NOOA built it and starts a fragment root: the model
+      server receives ``FRAGMENT_ROOT_HEADER`` with the reason and starts a new chain.
+      Reasons: ``instructions_changed``, ``tools_changed``, ``history_rewritten`` (an
+      earlier conversation was edited) and ``new_conversation`` (for example a nested
+      NOOA method whose first request carries its prefill call).
+    """
+
+    def __init__(self) -> None:
+        self._conversations: list[_Conversation] = []
+
+    def project(
+        self, items: list[dict[str, Any]], instructions: str | None, tools: list[dict[str, Any]]
+    ) -> _Projection:
+        reason = None
+        for conversation in reversed(self._conversations):
+            new = _new_items(conversation.items, items)
+            if new is None or assistant_fingerprint(new):
+                continue
+            if instructions != conversation.instructions:
+                reason = reason or "instructions_changed"
+            elif tools != conversation.tools:
+                reason = reason or "tools_changed"
+            else:
+                return _Projection(conversation.items + new, conversation)
+        if not self._conversations or not assistant_fingerprint(items):
+            return _Projection(list(items), None)
+        if reason is None:
+            edited = any(items[:1] == conversation.items[:1] for conversation in self._conversations)
+            reason = "history_rewritten" if edited else "new_conversation"
+        return _Projection(list(items), None, reason)
+
+    def commit(
+        self,
+        projection: _Projection,
+        instructions: str | None,
+        tools: list[dict[str, Any]],
+        output: list[dict[str, Any]],
+    ) -> None:
+        if projection.conversation is not None:
+            self._conversations.remove(projection.conversation)
+        self._conversations.append(_Conversation(projection.items + output, instructions, tools))
+
+
 def _responses_tool_schema(tool: Tool) -> dict[str, Any]:
     schema = tool.get_parameter_schema(strict=True)
     return {
@@ -235,6 +356,7 @@ class GymResponsesLLM(UnifiedLLM):
         on_call: Callable[[GymModelCall], None] | None = None,
         sampling_overrides: dict[str, Any] | None = None,
         windows: WindowRecorder | None = None,
+        append_only: bool | None = None,
     ) -> None:
         super().__init__(model=model)
         self._server_client = server_client
@@ -245,6 +367,10 @@ class GymResponsesLLM(UnifiedLLM):
         self._sampling_overrides = dict(sampling_overrides or {})
         self._cookies = cookies
         self._windows = windows
+        # Token capture needs append-only requests; it is on whenever the model path captures tokens.
+        if append_only is None:
+            append_only = f"/{TOKEN_CAPTURE_PATH_SEGMENT}/" in model_url_path
+        self._history = AppendOnlyHistory() if append_only else None
         self._calls = 0
         self._lock = asyncio.Lock()
 
@@ -285,12 +411,17 @@ class GymResponsesLLM(UnifiedLLM):
         self._calls += 1
 
         input_items, instructions = _responses_input(messages, gaps=self._state.gaps)
+        tool_schemas = [_responses_tool_schema(tool) for tool in tools or []]
+        projection = None
+        if self._history is not None:
+            projection = self._history.project(input_items, instructions, tool_schemas)
+            input_items = projection.items
         request: dict[str, Any] = {
             "input": input_items,
             "instructions": instructions,
             "model": None,
             "parallel_tool_calls": False,
-            "tools": [_responses_tool_schema(tool) for tool in tools or []],
+            "tools": tool_schemas,
         }
         if output_model is not None:
             output_schema = output_model.model_json_schema()
@@ -320,12 +451,17 @@ class GymResponsesLLM(UnifiedLLM):
         self._state.calls.append(call)
         if self._on_call is not None:
             self._on_call(call)
+        extra: dict[str, Any] = {}
+        if projection is not None and projection.fragment_reason is not None:
+            extra["headers"] = {FRAGMENT_ROOT_HEADER: projection.fragment_reason}
         http_response = await self._server_client.post(
             server_name=self._model_server_name,
             url_path=self._model_url_path,
             json=body,
             cookies=self._cookies,
+            **extra,
         )
+        context_full = None
         try:
             await raise_for_status(http_response)
         except aiohttp.ClientResponseError as error:
@@ -335,10 +471,25 @@ class GymResponsesLLM(UnifiedLLM):
                 if isinstance(content, bytes):
                     content = content.decode(errors="replace")
                 error.message = f"{error.message}: {content}"
-            raise
+            if self._history is None or not is_context_full_error(error):
+                raise
+            context_full = PolicyContextFull(error.message)
+        if context_full is not None:
+            # Raised outside the except block so NOOA's cause walk cannot find the 400.
+            raise context_full
         raw = await get_response_json(http_response)
         response = NeMoGymResponse.model_validate(raw)
         call.response = response
+        if projection is not None:
+            self._history.commit(projection, instructions, tool_schemas, [_dump(item) for item in response.output])
+            if projection.fragment_reason is not None:
+                self._state.fragment_roots.append(FragmentRoot(self._calls, projection.fragment_reason))
+                self._state.gaps.append(
+                    ObservationGap(
+                        code="capture_fragment_root",
+                        detail=f"Policy call {self._calls} started a new token chain: {projection.fragment_reason}.",
+                    )
+                )
         if self._windows is not None:
             self._windows.record_call(response)
         self._cookies.update({name: morsel.value for name, morsel in http_response.cookies.items()})

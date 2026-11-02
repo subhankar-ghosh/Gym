@@ -81,6 +81,7 @@ from nemo_gym.server_utils import (
 from nemo_gym.telemetry.endpoints import traced_endpoint
 from nemo_gym.telemetry.span_groups import GymSpanGroup
 from nemo_gym.token_id_capture import (
+    FRAGMENT_ROOT_HEADER,
     CaptureContext,
     capture_tokens,
     current_capture_context,
@@ -1630,6 +1631,7 @@ class _CaptureMiddleware:
                 delta_records=self._delta_records,
                 external_staging=self._external_staging,
                 admitted_at=time.time(),
+                fragment_root_reason=_unique_request_header(scope.get("headers") or [], FRAGMENT_ROOT_HEADER.encode()),
             )
             sink_token = set_token_sink(capture_context)
 

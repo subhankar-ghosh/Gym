@@ -12,6 +12,20 @@ side effects belong to NOOA and are not reliably visible to verification or repl
 the outer `execute_python` call from nested resource calls. A sandboxed or remote executor is a future integration;
 sandboxed execution is not implemented here.
 
+## Token capture (RL)
+
+When the model path captures tokens (`/training-token-capture/` in the URL), every policy request is append-only:
+it equals the previous request plus the exact reply plus new items. NeMo RL needs this to train a rollout as one token
+chain.
+
+- NOOA rebuilds its messages each call and moves `<context>` blocks to the end. The old block stays where it was sent;
+  a changed block is appended.
+- A request that extends no earlier call (edited history, changed instructions or tools, a nested NOOA method) starts a
+  fragment root: it carries the `x-nemo-gym-capture-fragment-root` header with the reason, and the model server starts a
+  new chain instead of poisoning the rollout. Each one is an observation gap `capture_fragment_root`.
+- A full context ends the episode (`context_full`); NOOA does not archive history and retry.
+- Model server config: `responses_api_models/vllm_model/configs/vllm_model_nooa_rl.yaml`.
+
 ## Window-level RL
 
 Set `window_rl: true` to cut each episode into windows. A window is the policy calls between two changes of the
