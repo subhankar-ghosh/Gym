@@ -53,6 +53,6 @@ kaggle_nooa_rl_agent:
           cell_timeout_secs: 2400
           time_limit_secs: 12600
           validation_timeout_secs: 300
-          context_window: 131072
+          context_window: 114688
           model_call_timeout_secs: 1800
           model_call_retries: 2
