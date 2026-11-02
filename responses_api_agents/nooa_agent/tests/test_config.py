@@ -91,8 +91,16 @@ def test_agent_config_names_policy_call_budget_explicitly() -> None:
         agent_config(max_steps=6)
 
 
-def test_sandboxed_execution_mode_is_reserved_for_a_future_runner() -> None:
-    assert invocation_config(execution_mode="sandboxed").execution_mode == "sandboxed"
+def test_sandboxed_execution_mode_needs_a_sandbox_block() -> None:
+    with pytest.raises(ValidationError, match="needs a sandbox block"):
+        invocation_config(execution_mode="sandboxed")
+    sandboxed = NOOAInvocationConfig.model_validate(
+        {"execution_mode": "sandboxed", "sandbox": {"python": "/opt/nooa-venv/bin/python"}}
+    )
+    assert sandboxed.agent_class is None and sandboxed.sandbox.max_iterations == 220
+    assert sandboxed.sandbox.context_window == 131072 and sandboxed.sandbox.time_limit_secs == 12600
+    with pytest.raises(ValidationError, match="needs agent_class"):
+        NOOAInvocationConfig.model_validate({"execution_mode": "embedded"})
 
 
 def test_validate_invocation_returns_agent_and_adapter() -> None:

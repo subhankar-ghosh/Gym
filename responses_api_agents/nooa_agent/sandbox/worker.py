@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""One NOOA MLE episode inside the sandbox; model calls go to the Gym relay.
+
+Runs under the NOOA image's interpreter (packaged ``nooa``, ``nooa_bench``, ``nooa_cli``),
+never in the Gym process. A port of the RL pilot's ``split_worker_adapter.py``
+(mlebench-nemo00agents, scripts/nooa-rl/pilot/overrides/scripts/nooa-mle-gpuonly/); keep in
+sync. Differences:
+
+- the LLM is ``RelayLLM``: each call is posted to the Gym agent's relay
+  (``NOOA_RELAY_ADDRESS``), which makes the real Gym model call;
+- the fail-closed ``leak_preflight.py`` runs here before the agent is built (exit 3 on failure);
+- ``self.gpu`` (GPU worker queue) is installed only when ``NOOA_SPLIT_QUEUE_DIR`` is set;
+- task text, validator and instructions are found next to this file.
+
+Paths come from the environment: DATA_DIR, SUBMISSION_DIR, CODE_DIR, LOGS_DIR,
+NOOA_WORKING_DIR (and NOOA_TASK_ROOT, NOOA_RUNS_ROOT for the GPU queue).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import http.client
+import json
+import logging
+import os
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import nooa.unifiedllm as unifiedllm_pkg  # noqa: E402
+import nooa_bench.mlebench_adapter as adapter  # noqa: E402
+from nooa import Context  # noqa: E402
+from nooa.agentdoc import doc  # noqa: E402
+from nooa.tools.shell_tools import ShellResult, ShellTools  # noqa: E402
+from nooa.unifiedllm import LLMResponse, ToolCall, UnifiedLLM  # noqa: E402
+from nooa_bench.bench_agent import BenchAgent as PackagedBenchAgent  # noqa: E402
+from nooa_cli.tools.repo_tools import RepoTools  # noqa: E402
+from task_timing import get_task_timing  # noqa: E402
+from validation_prompt import rewrite_validation_instructions  # noqa: E402
+from workspace_prompt import rewrite_workspace_paths  # noqa: E402
+
+logger = logging.getLogger("nooa_bench.gym_sandbox_worker")
+_active_agent: "SandboxBenchAgent | None" = None
+_shutdown_signal: int | None = None
+PREFLIGHT_FAILED = 3
+VALIDATION_SCRIPT = HERE / "validate_submission.sh"
+GPU_ENABLED = bool(os.environ.get("NOOA_SPLIT_QUEUE_DIR"))
+
+
+# ---- relay LLM -------------------------------------------------------------------------
+
+
+class RelayError(RuntimeError):
+    """The relay refused or failed a call. ``terminal``: the episode is over."""
+
+    def __init__(self, message: str, *, terminal: bool = False) -> None:
+        super().__init__(message)
+        self.terminal = terminal
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._path)
+
+
+def _connection(address: str, timeout: float) -> http.client.HTTPConnection:
+    """``tcp:HOST:PORT`` (through the sandbox bridge) or ``unix:PATH``."""
+    kind, _, rest = address.partition(":")
+    if kind == "unix":
+        return _UnixHTTPConnection(rest, timeout)
+    host, _, port = rest.rpartition(":")
+    return http.client.HTTPConnection(host, int(port), timeout=timeout)
+
+
+def _post(address: str, path: str, payload: dict, timeout: float) -> tuple[int, dict]:
+    connection = _connection(address, timeout)
+    try:
+        connection.request(
+            "POST", path, body=json.dumps(payload), headers={"Content-Type": "application/json"}
+        )
+        response = connection.getresponse()
+        body = response.read()
+        return response.status, json.loads(body or b"{}")
+    finally:
+        connection.close()
+
+
+def _fingerprint(message: dict[str, Any]) -> str:
+    """Identify an echoed assistant turn: its tool-call ids, else its text and reasoning."""
+    calls = message.get("tool_calls") or []
+    if calls:
+        return "tc:" + ",".join(str(call.get("id")) for call in calls)
+    text = json.dumps([message.get("content") or "", message.get("reasoning_content") or ""])
+    return "tx:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+class RelayLLM(UnifiedLLM):
+    """NOOA LLM client whose calls are made by the Gym agent server (token capture, windows).
+
+    Each echoed assistant turn is tagged with the relay id of the reply it repeats, so the
+    Gym side can replay the exact model output instead of NOOA's chat-format echo.
+    """
+
+    def __init__(self, model: str, *, address: str, timeout: float, **config: Any) -> None:
+        super().__init__(model=model, **config)
+        self._address = address
+        self._timeout = timeout
+        self._reply_ids: dict[str, str] = {}
+
+    def call(self, messages, tools=None, output_model=None, **kwargs) -> LLMResponse:
+        raise RuntimeError("RelayLLM supports async NOOA entrypoints only")
+
+    def _message(self, message: Any) -> dict[str, Any]:
+        if not isinstance(message, dict):
+            message = getattr(message, "assistant_message", None) or {"role": "assistant", "content": str(message)}
+        if message.get("role") == "assistant":
+            reply_id = self._reply_ids.get(_fingerprint(message))
+            if reply_id is not None:
+                message = {**message, "relay_reply_id": reply_id}
+        return message
+
+    async def acall(self, messages, tools=None, output_model=None, **kwargs) -> LLMResponse:
+        payload = {
+            "messages": [self._message(message) for message in messages],
+            "tools": [
+                {"name": tool.name, "description": tool.description, "parameters": tool.get_parameter_schema(strict=True)}
+                for tool in tools or []
+            ],
+            "output_schema": (
+                {"name": output_model.__name__, "schema": output_model.model_json_schema()}
+                if output_model is not None
+                else None
+            ),
+            # extra_body (chat_template_kwargs) is set on the Gym model server, and the
+            # prompt cache key is a client-side hint; neither is forwarded.
+            "kwargs": {
+                key: value
+                for key, value in kwargs.items()
+                if key not in {"extra_body", "prompt_cache_key"} and _jsonable(value)
+            },
+        }
+        status, body = await asyncio.to_thread(_post, self._address, "/nooa/v1/call", payload, self._timeout)
+        if status != 200:
+            raise RelayError(f"relay {status}: {body.get('detail', body)}", terminal=status == 409)
+        tool_calls = [ToolCall(id=c["id"], name=c["name"], arguments=c["arguments"]) for c in body["tool_calls"]]
+        content = body["content"] or ""
+        if not tool_calls and tools and "<tool_call>" in content:
+            # As NOOA's CompletionClient: a tool call the server's parser left in the text.
+            tool_calls = unifiedllm_pkg.unifiedllm._extract_xml_tool_calls(content)
+        assistant: dict[str, Any] = {"role": "assistant", "content": content}
+        if tool_calls:
+            assistant["tool_calls"] = [
+                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+                for c in tool_calls
+            ]
+        parsed: Any = content
+        if output_model is not None and not tool_calls:
+            parsed = unifiedllm_pkg.unifiedllm._instantiate_output_model(
+                output_model, unifiedllm_pkg.extract_and_parse_json(content or body.get("reasoning") or "")
+            )
+        response = LLMResponse(
+            raw_response=body,
+            content="" if tool_calls else parsed,
+            tool_calls=tool_calls,
+            finish_reason="tool_calls" if tool_calls else body["finish_reason"],
+            assistant_message=assistant,
+            reasoning=body.get("reasoning"),
+            usage=body.get("usage"),
+        )
+        # NOOA echoes the reply as content (None with tool calls), reasoning and tool calls.
+        echo = {
+            "content": "" if tool_calls else content,
+            "reasoning_content": body.get("reasoning"),
+            "tool_calls": assistant.get("tool_calls"),
+        }
+        self._reply_ids[_fingerprint(echo)] = body["id"]
+        return response
+
+
+def _jsonable(value: Any) -> bool:
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+# ---- preflight -------------------------------------------------------------------------
+
+
+def run_preflight(args: list[str], logs_dir: Path) -> bool:
+    """Fail-closed leak check inside this sandbox, before any model call."""
+    started = time.time()
+    # litellm (imported with nooa) sets this cache path; the name matches the secret pattern.
+    known = [f"--allow-env=TIKTOKEN_CACHE_DIR={os.environ['TIKTOKEN_CACHE_DIR']}"] if "TIKTOKEN_CACHE_DIR" in os.environ else []
+    result = subprocess.run(
+        [sys.executable, "-I", str(HERE / "leak_preflight.py"), *args, *known],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    record = {
+        "returncode": result.returncode,
+        "seconds": round(time.time() - started, 1),
+        "stdout": result.stdout[-20000:],
+        "stderr": result.stderr[-5000:],
+    }
+    adapter.write_json(logs_dir / "preflight.json", record)
+    return result.returncode == 0
+
+
+# ---- the pilot adapter (split_worker_adapter.py) ---------------------------------------
+
+
+class VisibleFailureShellTools(ShellTools):
+    """Expose command stderr even when CodeAct prints only ``result.stdout``."""
+
+    async def run(self, command: str, *, stdin: str | None = None, timeout: float = 30.0) -> ShellResult:
+        result = await super().run(command, stdin=stdin, timeout=timeout)
+        if result.returncode == 0 or not result.stderr:
+            return result
+        diagnostic = f"\n[Shell command exited {result.returncode}; stderr follows]\n{result.stderr}"
+        return ShellResult(
+            stdout=result.stdout + diagnostic,
+            stderr=result.stderr,
+            returncode=result.returncode,
+            matches=result.matches,
+        )
+
+
+def required_path(name: str) -> Path:
+    value = os.environ.get(name)
+    if not value:
+        raise ValueError(f"{name} is required for a sandboxed NOOA episode")
+    return Path(value).resolve()
+
+
+data_dir = required_path("DATA_DIR")
+submission_dir = required_path("SUBMISSION_DIR")
+code_dir = required_path("CODE_DIR")
+logs_dir = required_path("LOGS_DIR")
+working_dir = required_path("NOOA_WORKING_DIR")
+if GPU_ENABLED:
+    required_path("NOOA_RUNS_ROOT")
+    required_path("NOOA_TASK_ROOT")
+
+shell_paths = {"DATA_DIR": data_dir, "SUBMISSION_DIR": submission_dir, "CODE_DIR": code_dir, "LOGS_DIR": logs_dir}
+exports = " ".join(f"{key}={shlex.quote(str(value))}" for key, value in shell_paths.items())
+SHELL_INIT = os.environ.get(
+    "NOOA_SHELL_INIT", 'eval "$(/opt/conda/bin/conda shell.bash hook)" && conda activate agent'
+)
+adapter.MLE_SHELL_INIT = f"{SHELL_INIT} && export {exports} && unset CUDA_VISIBLE_DEVICES"
+
+original_build_task = adapter.build_task
+
+
+def build_sandbox_task(*args: object, **kwargs: object) -> str:
+    task = original_build_task(*args, **kwargs)
+    task = rewrite_workspace_paths(task, working_dir)
+    task = rewrite_validation_instructions(task, str(VALIDATION_SCRIPT))
+    if GPU_ENABLED:
+        from split_prompt import rewrite_split_execution_instructions
+
+        task = rewrite_split_execution_instructions(task)
+    return task
+
+
+adapter.build_task = build_sandbox_task
+original_detect_compute_environment = adapter.detect_compute_environment
+
+
+def detect_sandbox_compute() -> adapter.ComputeEnvironment:
+    detected = original_detect_compute_environment()
+    return adapter.ComputeEnvironment(
+        cpu_count=len(os.sched_getaffinity(0)),
+        cpu_model=detected.cpu_model,
+        memory_gib=None,
+        gpu_devices=(),
+    )
+
+
+adapter.detect_compute_environment = detect_sandbox_compute
+
+
+class SandboxBenchAgent(PackagedBenchAgent):
+    """BenchAgent with CPU-local ``shell``, optional remote ``gpu``, per-turn snapshots."""
+
+    def _seed_todos(self) -> None:
+        restored = getattr(self, "_resume_todo_state", None)
+        if restored is None:
+            # A generic planning todo caused Nano CodeAct to spend entire
+            # MLE attempts editing the todo list without writing a solution.
+            return
+        # BenchAgent clears todos at evaluation start. Restore the snapshot at
+        # that exact hook so a continuation keeps its work plan.
+        self.todo.from_dict(restored)
+        self._resume_todo_state = None
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        global _active_agent
+        from nooa.storage import SQLiteStorageManager
+
+        configured_iterations = int(kwargs.get("max_iterations", 300))
+        configured_time_limit = float(kwargs.get("time_limit_secs", 36_000))
+        storage = SQLiteStorageManager(logs_dir / "nooa-agent-state.sqlite3")
+        kwargs["storage"] = storage
+        super().__init__(*args, **kwargs)
+        contract = Context(
+            "MLE CodeAct execution: This cell is Python, not Bash. Never put a "
+            "shell command directly in the cell; never import subprocess or "
+            "call asyncio.run(). ShellTools.run is async: use "
+            "`r = await self.shell.run(\"python3 -c 'import sklearn; "
+            "print(sklearn.__version__)'\")`; then `print(r.text)` and check "
+            "`r.returncode`. Numpy, pandas, scipy, and scikit-learn are already "
+            "installed in the shell's agent Python. They need not import in "
+            "this CodeAct cell; do not install them. Immediately write a "
+            "reproducible `code/solution.py` using "
+            "`await self.shell.write_file(\"code/solution.py\", script)`, "
+            "then run it through `await self.shell.run(\"python3 "
+            "code/solution.py\", timeout=600)`. Print the result text and "
+            "fix every nonzero return code. Complete the requested artifact "
+            "work before revisiting todos.",
+            prefix=True,
+        )
+        self.context_manager["mle_execution_contract"] = contract
+        self._configured_total_iterations = configured_iterations
+        self._configured_active_time_limit = configured_time_limit
+        self._durable_turns_completed = 0
+        self._split_stop_reason: str | None = None
+        self._split_restored = storage.restore_latest_snapshot(self)
+        if self._split_restored:
+            # NOOA restores static blocks as plain values, i.e. as suffix blocks. Put the
+            # contract back into the system prompt so the resumed prompt keeps its prefix.
+            self.context_manager["mle_execution_contract"] = contract
+        # Launch settings are authoritative; an old snapshot must not replace
+        # the total limits selected for this continuation.
+        self._configured_total_iterations = configured_iterations
+        self._configured_active_time_limit = configured_time_limit
+        self._time_limit_secs = configured_time_limit
+        self._timing = get_task_timing()
+        self._resume_todo_state = self.todo.to_dict() if self._split_restored else None
+        if self._split_restored:
+            self.context["resume_notice"] = (
+                "This MLE task resumed from its durable NOOA checkpoint. Prior "
+                "event history and task files are available; continue the existing work."
+            )
+        remaining_iterations = max(0, configured_iterations - int(self._durable_turns_completed))
+        config = self._codeact_strategy.config
+        if hasattr(config, "model_copy"):
+            config = config.model_copy(update={"max_iterations": max(1, remaining_iterations)})
+        else:
+            config.max_iterations = max(1, remaining_iterations)
+        self._codeact_strategy.config = config
+        self._max_iterations = remaining_iterations
+        self.event_manager.on("AfterTurn", self._checkpoint_after_turn)
+        self._last_snapshot_sha = self._read_last_snapshot_sha()
+        if self._split_restored:
+            self._record_resume()
+        else:
+            self._snapshot_submission()  # turn 0: the crash-recovery placeholder
+        _active_agent = self
+
+    def _read_last_snapshot_sha(self) -> str | None:
+        history = logs_dir / "submission_history.jsonl"
+        if not history.is_file():
+            return None
+        lines = history.read_text(encoding="utf-8").splitlines()
+        return json.loads(lines[-1])["sha256"] if lines else None
+
+    def _snapshot_submission(self, *, resume: bool = False) -> None:
+        """Keep a copy of submission.csv each time it changes, keyed by turn.
+
+        With resume=True, always write a record (marked "resume", sha256 None if there is
+        no file): the grader masks the window open at the cut and re-grades this file.
+        """
+        path = submission_dir / "submission.csv"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        if digest is None and not resume:
+            return
+        if digest == self._last_snapshot_sha and not resume:
+            return
+        turn = self._durable_turns_completed
+        if digest is not None:
+            folder = logs_dir / "submission_history"
+            folder.mkdir(exist_ok=True)
+            shutil.copy2(path, folder / f"turn-{turn:03d}-{digest[:8]}.csv")
+        record = {"turn": turn, "sha256": digest, "time": time.time()}
+        if resume:
+            record["resume"] = True
+        if self._timing is not None:
+            record["active_seconds"] = float(self._timing.snapshot()["active_seconds"])
+        with (logs_dir / "submission_history.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record) + "\n")
+        self._last_snapshot_sha = digest
+
+    def _record_resume(self) -> None:
+        try:
+            (logs_dir / "turns_completed").write_text(str(self._durable_turns_completed))
+            self._snapshot_submission(resume=True)
+        except Exception:
+            logger.exception("Failed to record resume in submission history")
+
+    def _save_durable_checkpoint(self, reason: str) -> None:
+        try:
+            snapshot_id = self._storage.save_snapshot(self)
+            logger.info(
+                "Saved durable NOOA checkpoint %s after %s (%d/%d turns)",
+                snapshot_id,
+                reason,
+                self._durable_turns_completed,
+                self._configured_total_iterations,
+            )
+        except Exception:
+            logger.exception("Failed to save durable NOOA checkpoint after %s", reason)
+
+    def _checkpoint_after_turn(self, event: object) -> None:
+        if getattr(event, "method_name", None) != "_solve_task":
+            return
+        self._durable_turns_completed += 1
+        try:
+            (logs_dir / "turns_completed").write_text(str(self._durable_turns_completed))
+            self._snapshot_submission()
+        except Exception:
+            logger.exception("Failed to snapshot submission after turn")
+        self._save_durable_checkpoint("turn")
+
+    def request_checkpoint(self, signum: int) -> None:
+        self._split_stop_reason = f"signal_{signum}"
+        self._save_durable_checkpoint("termination signal")
+        if self._timing is not None:
+            self._timing.mark("checkpointed", termination_signal=signum)
+
+    def _runtime_budget_block(self) -> str:
+        if self._timing is None:
+            return super()._runtime_budget_block()
+        state = self._timing.snapshot()
+        remaining = max(0.0, self._configured_active_time_limit - float(state["active_seconds"]))
+        return (
+            "LIVE EXECUTION BUDGET\n"
+            f"- Active task time: {int(remaining)}s remaining of "
+            f"{int(self._configured_active_time_limit)}s.\n"
+            f"- GPU queue blockage excluded so far: "
+            f"{float(state['gpu_queue_blocked_seconds']):.1f}s.\n"
+            f"- CodeAct ceiling: {self._configured_total_iterations} total turns; "
+            f"{self._durable_turns_completed} completed across allocations.\n"
+            "Use the remaining active budget for validation-backed improvements "
+            "and preserve enough time to finalize the incumbent."
+        )
+
+    async def _run_evaluation(self, task_input: dict) -> dict:
+        if self._durable_turns_completed >= self._configured_total_iterations:
+            self._split_stop_reason = "iteration_limit"
+            return {"response": "", "success": False, "terminal": True, "stop_reason": self._split_stop_reason}
+        if (
+            self._timing is not None
+            and self._timing.remaining_active_seconds(self._configured_active_time_limit) <= 0
+        ):
+            self._split_stop_reason = "active_time_limit"
+            return {"response": "", "success": False, "terminal": True, "stop_reason": self._split_stop_reason}
+
+        solve = asyncio.create_task(super()._run_evaluation(task_input))
+        checkpoint_interval = max(1.0, float(os.environ.get("NOOA_TIMING_CHECKPOINT_SECS", "5")))
+        last_checkpoint = time.monotonic()
+        while not solve.done():
+            await asyncio.sleep(0.5)
+            if self._timing is None:
+                continue
+            state = self._timing.snapshot()
+            if time.monotonic() - last_checkpoint >= checkpoint_interval:
+                self._timing.persist(advance=False)
+                last_checkpoint = time.monotonic()
+            if float(state["active_seconds"]) >= self._configured_active_time_limit:
+                self._split_stop_reason = "active_time_limit"
+                self._save_durable_checkpoint("active time limit")
+                self._timing.mark("exhausted", stop_reason=self._split_stop_reason)
+                solve.cancel()
+                await asyncio.gather(solve, return_exceptions=True)
+                return {"response": "", "success": False, "terminal": True, "stop_reason": self._split_stop_reason}
+        result = await solve
+        error_text = str(result.get("error", "")) if isinstance(result, dict) else ""
+        self._split_stop_reason = (
+            "iteration_limit"
+            if not result.get("success", False) and "iteration" in error_text.lower()
+            else "agent_finished"
+        )
+        self._save_durable_checkpoint("agent finish")
+        return result
+
+    def _install_python_tools(self, cwd: str) -> None:
+        self.shell = VisibleFailureShellTools(cwd=cwd, init_command=self._shell_init_command)
+        self.repo = RepoTools(root=cwd, session=self.shell.session)
+        tools = [RepoTools, ShellTools]
+        if GPU_ENABLED:
+            from remote_gpu_shell import RemoteGpuShell
+
+            self.gpu = RemoteGpuShell(cwd)
+            tools.append(RemoteGpuShell)
+        self.context_manager["python_tools"] = Context(doc(*tools), prefix=True)
+
+
+adapter.BenchAgent = SandboxBenchAgent
+original_run_mlebench_task = adapter.run_mlebench_task
+
+
+async def run_sandbox_mlebench_task(args: object) -> dict[str, object]:
+    result = await original_run_mlebench_task(args)
+    agent = _active_agent
+    if agent is not None:
+        agent_result = result.get("agent_result")
+        if isinstance(agent_result, dict):
+            result["interrupted"] = agent_result.get("interrupted", False)
+            result["terminal"] = agent_result.get("terminal", False)
+            result["stop_reason"] = agent_result.get("stop_reason", agent._split_stop_reason)
+        if agent._timing is not None:
+            result["task_timing"] = agent._timing.snapshot(persist=True)
+    return result
+
+
+adapter.run_mlebench_task = run_sandbox_mlebench_task
+
+
+def request_shutdown(signum: int, _frame: object) -> None:
+    global _shutdown_signal
+    _shutdown_signal = signum
+
+
+async def run_with_shutdown(args: object) -> dict[str, object]:
+    timing = get_task_timing()
+    active_limit = float(getattr(args, "time_limit_secs", 36_000))
+    task = asyncio.create_task(adapter.run_mlebench_task(args))
+    while not task.done():
+        await asyncio.sleep(0.25)
+        if _shutdown_signal is not None:
+            if _active_agent is not None:
+                _active_agent.request_checkpoint(_shutdown_signal)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            return {
+                "success": False,
+                "model": getattr(args, "model", None),
+                "agent": "nooa_bench.SandboxBenchAgent",
+                "interrupted": True,
+                "terminal": False,
+                "stop_reason": f"signal_{_shutdown_signal}",
+                "task_timing": timing.snapshot(persist=True) if timing is not None else None,
+            }
+        if timing is not None and timing.remaining_active_seconds(active_limit) <= 0:
+            if _active_agent is not None:
+                _active_agent._split_stop_reason = "active_time_limit"
+                _active_agent._save_durable_checkpoint("active time limit")
+            timing.mark("exhausted", stop_reason="active_time_limit")
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            return {
+                "success": False,
+                "model": getattr(args, "model", None),
+                "agent": "nooa_bench.SandboxBenchAgent",
+                "interrupted": False,
+                "terminal": True,
+                "stop_reason": "active_time_limit",
+                "task_timing": timing.snapshot(persist=True),
+            }
+    return await task
+
+
+def main() -> None:
+    # Worker-only options come before "--"; the rest are nooa_bench.mlebench_adapter options.
+    argv = sys.argv[1:]
+    split = argv.index("--") if "--" in argv else len(argv)
+    own, rest = argv[:split], argv[split + 1 :]
+    preflight_args = json.loads(own[own.index("--preflight-args") + 1]) if "--preflight-args" in own else None
+    relay_timeout = float(own[own.index("--relay-timeout") + 1]) if "--relay-timeout" in own else 7200.0
+    context_window = int(own[own.index("--context-window") + 1]) if "--context-window" in own else None
+
+    args = adapter.parse_args(
+        [
+            "--instructions-file",
+            str(HERE / "instructions.txt"),
+            *rest,
+            "--working-dir",
+            str(working_dir),
+            "--data-dir",
+            str(data_dir),
+            "--submission-dir",
+            str(submission_dir),
+            "--code-dir",
+            str(code_dir),
+            "--logs-dir",
+            str(logs_dir),
+            "--validation-script",
+            str(VALIDATION_SCRIPT),
+        ]
+    )
+    adapter.configure_logging(args.logs_dir)
+    if preflight_args is not None and not run_preflight(preflight_args, args.logs_dir):
+        logger.error("leak preflight failed; see %s", args.logs_dir / "preflight.json")
+        raise SystemExit(PREFLIGHT_FAILED)
+
+    address = os.environ.get("NOOA_RELAY_ADDRESS", "tcp:127.0.0.1:8000")
+    llm_config = {"context_window": context_window} if context_window else {}
+    unifiedllm_pkg.get_llm_client = lambda model, **_: RelayLLM(
+        model, address=address, timeout=relay_timeout, **llm_config
+    )
+
+    previous_handlers = {signum: signal.signal(signum, request_shutdown) for signum in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        result = asyncio.run(run_with_shutdown(args))
+    except Exception as exc:
+        logger.exception("Sandboxed NOOA episode failed")
+        result = {
+            "success": False,
+            "model": args.model,
+            "agent": "nooa_bench.SandboxBenchAgent",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+        if _active_agent is not None:
+            _active_agent._storage.close()
+    adapter.write_json(args.logs_dir / "nooa-result.json", result)
+    raise SystemExit(0 if result.get("success") else 1)
+
+
+if __name__ == "__main__":
+    main()

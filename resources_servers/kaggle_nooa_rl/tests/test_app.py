@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import os
 from http.cookiejar import CookieJar
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -51,7 +52,7 @@ def private_root(tmp_path: Path) -> Path:
     return tmp_path / "private"
 
 
-def make_client(tmp_path: Path, private_root: Path) -> TestClient:
+def make_client(tmp_path: Path, private_root: Path, **staging: str) -> TestClient:
     config = KaggleNOOARLConfig(
         host="0.0.0.0",
         port=8080,
@@ -59,6 +60,7 @@ def make_client(tmp_path: Path, private_root: Path) -> TestClient:
         name="",
         workspace_root=str(tmp_path / "workspaces"),
         private_root=str(private_root),
+        **staging,
     )
     server = KaggleNOOARLResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
     return TestClient(server.setup_webserver(), cookies=StatelessCookieJar())
@@ -84,8 +86,8 @@ def test_hash_changes_with_the_file_and_grade_scores_a_copy(tmp_path: Path, priv
     no_file = client.post("/grade_submission", cookies=cookies).json()
     assert (no_file["hash"], no_file["status"]) == (None, "no_credit")
 
-    workspaces = list((tmp_path / "workspaces").iterdir())
-    assert len(workspaces) == 1
+    workspaces = list((tmp_path / "workspaces" / "episodes").iterdir())
+    assert [str(workspaces[0])] == [seeded.json()["workspace"]]
     submission = workspaces[0] / "submission" / "submission.csv"
     write_csv(submission, TRUTH)
     first = client.post("/submission_hash", cookies=cookies).json()["hash"]
@@ -120,3 +122,52 @@ def test_hash_changes_with_the_file_and_grade_scores_a_copy(tmp_path: Path, priv
 def test_grade_without_seed_is_an_infra_error(tmp_path: Path, private_root: Path) -> None:
     client = make_client(tmp_path, private_root)
     assert client.post("/grade_submission").json()["status"] == "infra_error"
+
+
+def test_seed_stages_task_data_once(tmp_path: Path, private_root: Path) -> None:
+    public = tmp_path / "public" / "task-1"
+    write_csv(public / "train.csv", TRUTH)
+    write_csv(public / "SampleSub.csv", ["0"] * 100)
+    (tmp_path / "descriptions").mkdir()
+    (tmp_path / "descriptions" / "task-1.md").write_text("# task-1")
+    meta = json.loads((private_root / "task-1" / "meta.json").read_text())
+    (private_root / "task-1" / "meta.json").write_text(json.dumps(meta | {"sample_file": "SampleSub.csv"}))
+    client = make_client(
+        tmp_path,
+        private_root,
+        public_root=str(tmp_path / "public"),
+        descriptions_root=str(tmp_path / "descriptions"),
+        stage_root=str(tmp_path / "stage"),
+    )
+    first = client.post("/seed_session", json={"task_id": "task-1"}).json()
+    second = client.post("/seed_session", json={"task_id": "task-1"}).json()
+    data = Path(first["data_dir"])
+    assert data == tmp_path / "stage" / "task-1" and second["data_dir"] == first["data_dir"]
+    assert sorted(p.name for p in data.iterdir()) == ["SampleSub.csv", "description.md", "sample_submission.csv", "train.csv"]
+    assert (data / "train.csv").stat().st_ino == (public / "train.csv").stat().st_ino  # hard link, no new inode
+    assert (data / "description.md").read_text() == "# task-1"
+    workspace = Path(first["workspace"])
+    assert first["runs_root"] == str(tmp_path / "workspaces") and first["stage_root"] == str(tmp_path / "stage")
+    assert (workspace / "data").resolve() == data and workspace != Path(second["workspace"])
+    assert all((workspace / name).is_dir() for name in ("code", "submission", "logs", "task/tmp"))
+    assert not list((tmp_path / "stage").glob(".*"))  # no temporary dirs left
+    assert client.post("/seed_session", json={"task_id": "../task-1"}).status_code == 400
+
+
+@pytest.mark.parametrize("plant", ["file_link", "dir_link", "fifo"])
+def test_grader_never_follows_planted_links(tmp_path: Path, private_root: Path, plant: str) -> None:
+    client = make_client(tmp_path, private_root)
+    seeded = client.post("/seed_session", json={"task_id": "task-1"})
+    workspace = Path(seeded.json()["workspace"])
+    answers = private_root / "task-1" / "answers.csv"
+    if plant == "file_link":
+        (workspace / "submission" / "submission.csv").symlink_to(answers)
+    elif plant == "dir_link":
+        (workspace / "submission").rmdir()
+        (workspace / "submission").symlink_to(answers.parent, target_is_directory=True)
+        (answers.parent / "submission.csv").symlink_to(answers)
+    else:
+        os.mkfifo(workspace / "submission" / "submission.csv")
+    assert client.post("/submission_hash", cookies=seeded.cookies).json() == {"hash": None}
+    graded = client.post("/grade_submission", cookies=seeded.cookies).json()
+    assert (graded["hash"], graded["status"]) == (None, "no_credit")

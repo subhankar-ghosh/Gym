@@ -35,3 +35,28 @@ episode's window rewards add up to value(final file) + 0.2.
   next window's reward starts from it), extends the episode timeout by the pause, and continues.
 
 `resources_servers/kaggle_nooa_rl` implements the two routes for Kaggle tasks.
+
+## Sandboxed MLE episodes (`execution_mode: sandboxed`)
+
+For Kaggle RL (`resources_servers/kaggle_nooa_rl`). Each episode runs the packaged NOOA `BenchAgent` in its own
+worker process (`sandbox/worker.py`, the NOOA image's interpreter), started by `sandbox_runner.py`:
+
+- `/seed_session` returns the episode workspace (`code/`, `submission/`, `logs/`, `data` -> staged task data).
+- `sandbox/isolate_episode.sh`: private user, PID, mount and network namespaces; only this workspace and this
+  task's data (read-only) are visible; `hide_paths` and the episode registry are covered; Landlock on by default.
+- The only connection is the model relay (`llm_relay.py`, a Unix socket, 127.0.0.1:8000 in the sandbox). Every
+  NOOA model call is made here by `GymResponsesLLM`, so budgets, windows and token capture apply. Each call has a
+  timeout (`model_call_timeout_secs`) and retries; then the episode ends graded (`model_call_timeout`).
+- `leak_preflight.py` runs in the sandbox before the first model call; a failure ends the episode masked.
+- `gpu_queue_dir` enables `self.gpu.run` (GPU worker queue). After each turn the worker saves a NOOA snapshot
+  (`logs/nooa-agent-state.sqlite3`), `turns_completed` and the submission history.
+- The policy model server needs `chat_template_kwargs: {truncate_history_thinking: false}`.
+
+Vendored from the mlebench-nemo00agents repo (keep in sync): `leak_preflight.py`, `landlock_exec.py`,
+`net_bridge.py` (scripts/nooa-rl); `remote_gpu_shell.py`, `queue_protocol.py`, `task_timing.py`
+(scripts/nooa-kaggle-split); `workspace_prompt.py`, `validation_prompt.py`, `split_prompt.py`,
+`instructions.txt`, `vendor/scripts/shared/*`. Ported with marked changes: `isolate_episode.sh`
+(isolate_task.sh), `validate_submission.sh`, `worker.py` (split_worker_adapter.py).
+
+Opt-in test of the real worker: `NOOA_TEST_WORKER_PYTHON=<python with nooa, nooa_bench, nooa_cli>` (needs user
+namespaces and Landlock; keep pytest's basetemp outside /tmp).

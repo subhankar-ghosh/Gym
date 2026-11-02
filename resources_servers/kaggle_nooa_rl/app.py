@@ -12,24 +12,36 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Kaggle task state for window-level NOOA RL: the submission file and its grade.
+"""Kaggle task state for window-level NOOA RL: the episode workspace, the submission and its grade.
 
-Each session has a workspace ``<workspace_root>/<session id>/``; the agent's sandbox writes
-``submission/submission.csv`` there. Grading copies the file out and scores the copy against
-``<private_root>/<task_id>/`` (answers.csv, meta.json, anchors.json). Scores go only to the
-agent server, which never shows them to the policy.
+``/seed_session`` makes the episode workspace ``<workspace_root>/episodes/<session id>/`` (code/,
+submission/, logs/, task/tmp/, and ``data`` -> the staged task data) and stages the task once:
+``<stage_root>/<task_id>/`` is the public bank dir (hard links, else copies), plus
+``description.md`` and ``sample_submission.csv`` when the sample has another name. The agent's
+sandbox writes ``submission/submission.csv`` in the workspace.
+
+Grading copies the file out (no symlinks, FIFOs or other file types are followed) and scores the
+copy against ``<private_root>/<task_id>/`` (answers.csv, meta.json, anchors.json). This server is
+the trusted side: it is the only one that reads the private bank. Scores go only to the agent
+server, which never shows them to the policy.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import os
+import re
 import shutil
+import stat
 import tempfile
+import uuid
 from dataclasses import asdict
 from pathlib import Path
+from typing import BinaryIO
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from nemo_gym.base_resources_server import (
@@ -45,17 +57,30 @@ from resources_servers.kaggle_nooa_rl.grade import file_value, grade
 
 
 SUBMISSION = Path("submission") / "submission.csv"
+SAMPLE_NAMES = ("sample_submission.csv", "sampleSubmission.csv", "SampleSubmission.csv")
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 class KaggleNOOARLConfig(BaseResourcesServerConfig):
     workspace_root: str
     private_root: str
+    # Task data staging; without public_root the workspace gets no data (unit tests).
+    public_root: str | None = None
+    descriptions_root: str | None = None
+    stage_root: str | None = None
 
 
 class KaggleSeedSessionRequest(BaseSeedSessionRequest):
     model_config = ConfigDict(extra="allow")
 
     task_id: str
+
+
+class KaggleSeedSessionResponse(BaseSeedSessionResponse):
+    workspace: str  # the episode's task root: code/, submission/, logs/, data
+    runs_root: str  # the dir holding every episode's workspace (the sandbox hides the others)
+    data_dir: str | None = None  # the staged, read-only task data
+    stage_root: str | None = None
 
 
 class KaggleVerifyRequest(BaseVerifyRequest):
@@ -67,7 +92,7 @@ class KaggleVerifyResponse(BaseVerifyResponse):
 
 
 class SubmissionHashResponse(BaseModel):
-    hash: str | None  # sha256 of submission.csv; None when there is no file
+    hash: str | None  # sha256 of submission.csv; None when there is no (regular) file
 
 
 class GradeSubmissionResponse(SubmissionHashResponse):
@@ -76,16 +101,79 @@ class GradeSubmissionResponse(SubmissionHashResponse):
     reason: str = ""
 
 
-def _sha256(path: Path) -> str | None:
-    if not path.is_file():
+def _open_submission(workspace: Path) -> BinaryIO | None:
+    """Open submission/submission.csv without following links (the sandbox owns the workspace).
+
+    Every component is opened with O_NOFOLLOW relative to its parent, so a symlink planted by
+    the agent cannot make this trusted process read another file (e.g. the hidden answers).
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fds: list[int] = []
+    try:
+        fds.append(os.open(workspace, flags | os.O_DIRECTORY))
+        fds.append(os.open(SUBMISSION.parent.name, flags | os.O_DIRECTORY, dir_fd=fds[-1]))
+        fd = os.open(SUBMISSION.name, flags | os.O_NONBLOCK, dir_fd=fds[-1])
+    except OSError:
         return None
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    finally:
+        for parent in fds:
+            os.close(parent)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
+def _copy_submission(workspace: Path, target: Path | None) -> str | None:
+    """sha256 of the submission; with ``target``, also copy it there. None if there is no file."""
+    stream = _open_submission(workspace)
+    if stream is None:
+        return None
+    digest = hashlib.sha256()
+    with stream, (target.open("wb") if target is not None else open(os.devnull, "wb")) as out:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+            out.write(chunk)
+    return digest.hexdigest()
+
+
+def _link_or_copy(source: str, target: str) -> None:
+    try:
+        os.link(source, target)  # no new inode: the cluster file-count quota is tight
+    except OSError:
+        shutil.copy2(source, target)
+
+
+def stage_task(task_id: str, public_root: Path, descriptions_root: Path, private_root: Path, stage_root: Path) -> Path:
+    """Build ``<stage_root>/<task_id>/`` once (atomic rename); later calls return it."""
+    target = stage_root / task_id
+    if target.is_dir():
+        return target
+    stage_root.mkdir(parents=True, exist_ok=True)
+    temporary = stage_root / f".{task_id}.{uuid.uuid4().hex}.tmp"
+    try:
+        shutil.copytree(public_root / task_id, temporary, symlinks=False, copy_function=_link_or_copy)
+        shutil.copyfile(descriptions_root / f"{task_id}.md", temporary / "description.md")
+        if not any((temporary / name).is_file() for name in SAMPLE_NAMES):
+            # The validator and the fallback submission look for a standard sample name.
+            sample = json.loads((private_root / task_id / "meta.json").read_text())["sample_file"]
+            shutil.copyfile(temporary / sample, temporary / "sample_submission.csv")
+        try:
+            os.rename(temporary, target)
+        except OSError:
+            if not target.is_dir():  # not a concurrent stager that won the rename
+                raise
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+    return target
 
 
 class KaggleNOOARLResourcesServer(SimpleResourcesServer):
     ray_enabled = False
     config: KaggleNOOARLConfig
     session_id_to_task: dict[str, str] = Field(default_factory=dict)
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    stage_locks: dict[str, asyncio.Lock] = Field(default_factory=dict)
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
@@ -94,15 +182,44 @@ class KaggleNOOARLResourcesServer(SimpleResourcesServer):
         return app
 
     def _workspace(self, request: Request) -> Path:
-        return Path(self.config.workspace_root) / request.session[SESSION_ID_KEY]
+        return Path(self.config.workspace_root) / "episodes" / request.session[SESSION_ID_KEY]
 
-    async def seed_session(self, request: Request, body: KaggleSeedSessionRequest) -> BaseSeedSessionResponse:
+    async def _stage(self, task_id: str) -> Path:
+        config = self.config
+        if not (config.descriptions_root and config.stage_root):
+            raise HTTPException(status_code=500, detail="public_root needs descriptions_root and stage_root")
+        async with self.stage_locks.setdefault(task_id, asyncio.Lock()):
+            return await asyncio.to_thread(
+                stage_task,
+                task_id,
+                Path(config.public_root),
+                Path(config.descriptions_root),
+                Path(config.private_root),
+                Path(config.stage_root),
+            )
+
+    async def seed_session(self, request: Request, body: KaggleSeedSessionRequest) -> KaggleSeedSessionResponse:
+        if not TASK_ID.fullmatch(body.task_id):
+            raise HTTPException(status_code=400, detail=f"bad task_id {body.task_id!r}")
         self.session_id_to_task[request.session[SESSION_ID_KEY]] = body.task_id
-        (self._workspace(request) / SUBMISSION).parent.mkdir(parents=True, exist_ok=True)
-        return BaseSeedSessionResponse()
+        workspace = self._workspace(request)
+        for name in ("code", "submission", "logs", "task/tmp"):
+            (workspace / name).mkdir(parents=True, exist_ok=True)
+        data_dir = None
+        if self.config.public_root:
+            data_dir = await self._stage(body.task_id)
+            link = workspace / "data"
+            if not link.is_symlink():
+                link.symlink_to(data_dir, target_is_directory=True)
+        return KaggleSeedSessionResponse(
+            workspace=str(workspace),
+            runs_root=self.config.workspace_root,
+            data_dir=None if data_dir is None else str(data_dir),
+            stage_root=self.config.stage_root if data_dir is not None else None,
+        )
 
     async def submission_hash(self, request: Request) -> SubmissionHashResponse:
-        return SubmissionHashResponse(hash=_sha256(self._workspace(request) / SUBMISSION))
+        return SubmissionHashResponse(hash=await asyncio.to_thread(_copy_submission, self._workspace(request), None))
 
     async def grade_submission(self, request: Request) -> GradeSubmissionResponse:
         task_id = self.session_id_to_task.get(request.session[SESSION_ID_KEY])
@@ -111,11 +228,9 @@ class KaggleNOOARLResourcesServer(SimpleResourcesServer):
         with tempfile.TemporaryDirectory() as tmp:
             # Grade a copy, so later writes by the agent cannot change what was scored.
             copy = Path(tmp) / "submission.csv"
-            source = self._workspace(request) / SUBMISSION
-            if source.is_file():
-                shutil.copyfile(source, copy)
+            digest = await asyncio.to_thread(_copy_submission, self._workspace(request), copy)
             result = await asyncio.to_thread(grade, copy, Path(self.config.private_root) / task_id)
-            return GradeSubmissionResponse(hash=_sha256(copy), **asdict(result))
+            return GradeSubmissionResponse(hash=digest, **asdict(result))
 
     async def verify(self, request: Request, body: KaggleVerifyRequest) -> KaggleVerifyResponse:
         """Whole-episode reward: the value of the final file (0.0 on an infra error)."""

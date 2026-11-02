@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -49,6 +50,7 @@ from responses_api_agents.nooa_agent.runner import (
     NOOARunRequest,
     NOOARunResult,
 )
+from responses_api_agents.nooa_agent.sandbox_runner import SandboxedNOOARunner
 from responses_api_agents.nooa_agent.windows import ClosedWindow, WindowRecorder
 
 
@@ -66,6 +68,7 @@ class _RunContext:
     rollout_id: str
     result: NOOARunResult | None = None
     windows: WindowRecorder | None = None
+    seed: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -232,13 +235,23 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         for state in self.registry.load_all():
             if not state["done"]:
                 self._close_interrupted(state)
-        self.runner = EmbeddedNOOARunner(
-            invocation=self.config.nooa,
-            server_client=self.server_client,
-            model_server_name=self.config.model_server.name,
-            resources_server_name=self.config.resources_server.name,
-            max_policy_calls=self.config.max_policy_calls,
-        )
+        if self.config.nooa.execution_mode == "sandboxed":
+            self.runner = SandboxedNOOARunner(
+                sandbox=self.config.nooa.sandbox,
+                server_client=self.server_client,
+                model_server_name=self.config.model_server.name,
+                max_policy_calls=self.config.max_policy_calls,
+                # Other episodes' windows and grades must stay out of every sandbox.
+                hide_paths=[self.config.episode_registry_dir] if self.config.episode_registry_dir else [],
+            )
+        else:
+            self.runner = EmbeddedNOOARunner(
+                invocation=self.config.nooa,
+                server_client=self.server_client,
+                model_server_name=self.config.model_server.name,
+                resources_server_name=self.config.resources_server.name,
+                max_policy_calls=self.config.max_policy_calls,
+            )
         super().model_post_init(context)
 
     @staticmethod
@@ -305,6 +318,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                     task_id=run_context.task_id,
                     rollout_id=run_context.rollout_id,
                     windows=run_context.windows,
+                    seed=run_context.seed,
                 )
             )
         if is_run_request:
@@ -400,6 +414,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         body: NOOAAgentRunRequest,
         record: dict[str, Any],
         windows: WindowRecorder | None = None,
+        on_seed: Callable[[dict[str, Any]], None] | None = None,
     ) -> NOOARunResult:
         """Seed the resources session (updating ``resource_cookies``) and run the episode."""
         seed = await self.server_client.post(
@@ -410,12 +425,17 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         )
         await raise_for_status(seed)
         _merge_cookies(resource_cookies, seed)
+        seed_info = await get_response_json(seed)
+        seed_info = seed_info if isinstance(seed_info, dict) else {}
+        if on_seed is not None:
+            on_seed(seed_info)
 
         run_context = _RunContext(
             model_url_path=self.url_path_for_run("/v1/responses", body),
             model_cookies=model_cookies,
             resource_cookies=resource_cookies,
             windows=windows,
+            seed=seed_info,
             **_identity(body),
         )
         token = _RUN_CONTEXT.set(run_context)
@@ -558,6 +578,11 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             self.registry.save(state)
             episode.notify()
 
+        def save_seed(seed: dict[str, Any]) -> None:
+            # The episode's workspace (NOOA snapshot, submission history) for a later restart.
+            state["seed"] = seed
+            self.registry.save(state)
+
         def save_turn() -> None:
             # After every policy call, so a restart sees the cutter as it was.
             state["cutter"] = vars(recorder.cutter).copy()
@@ -577,7 +602,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         transient = False
         try:
             run_result = await self._seed_and_run(
-                request, dict(request.cookies), resource_cookies, body, record, recorder
+                request, dict(request.cookies), resource_cookies, body, record, recorder, save_seed
             )
             reason, error = run_result.termination_reason, run_result.termination_error
         except _EpisodeTimeoutExceeded as timeout:

@@ -1,0 +1,286 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Sandboxed NOOA MLE episodes: one isolated worker process per episode.
+
+The worker (``sandbox/worker.py``, NOOA image interpreter) runs NOOA's CodeAct loop, its
+shell and Python cells inside ``sandbox/isolate_episode.sh``: private user, PID, mount and
+network namespaces, Landlock, only this episode's workspace and task data visible. Its only
+connection is the model relay (``llm_relay.py``) on a Unix socket, bridged to
+127.0.0.1:8000 in the sandbox. Every model call is made here by ``GymResponsesLLM``.
+
+The episode ends when the worker exits, when the relay reports an episode-ending error
+(policy budget, context full, model-call timeout), or when the Gym episode timeout cancels
+it. The worker's process group is always stopped before ``run`` returns, so the final file
+is graded only after the agent can no longer change it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from nemo_gym.server_utils import ServerClient
+from responses_api_agents.nooa_agent.config import NOOASandboxConfig
+from responses_api_agents.nooa_agent.gym_llm import GymResponsesLLM, RolloutLLMState
+from responses_api_agents.nooa_agent.llm_relay import LLMRelay, termination_reason
+from responses_api_agents.nooa_agent.observability import GymTraceHooks
+from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
+
+
+SANDBOX_DIR = Path(__file__).resolve().parent / "sandbox"
+PREFLIGHT_FAILED = 3  # worker.py exit code
+RELAY_PORT = 8000  # the model's address inside the sandbox (net_bridge.py)
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+class SandboxInfraError(ConnectionError):
+    """The sandbox could not start the episode (not the policy's fault: windows are masked)."""
+
+
+class SandboxedNOOARunner:
+    def __init__(
+        self,
+        *,
+        sandbox: NOOASandboxConfig,
+        server_client: ServerClient,
+        model_server_name: str,
+        max_policy_calls: int,
+        hide_paths: list[str] | None = None,
+    ) -> None:
+        self._config = sandbox
+        self._server_client = server_client
+        self._model_server_name = model_server_name
+        self._max_policy_calls = max_policy_calls
+        self._hide_paths = [*sandbox.hide_paths, *(hide_paths or [])]
+
+    def command(self, workspace: Path) -> list[str]:
+        config = self._config
+        worker = [config.python, str(SANDBOX_DIR / "worker.py")]
+        if config.preflight:
+            preflight = [
+                "--require-url",
+                f"http://127.0.0.1:{RELAY_PORT}/v1/models",
+                "--time-limit",
+                str(config.preflight_time_limit_secs),
+                "--own-run-root",
+                str(workspace),
+            ]
+            if self._hide_paths:
+                preflight += ["--deny-path", *self._hide_paths]
+            worker += ["--preflight-args", json.dumps(preflight)]
+        worker += [
+            "--relay-timeout",
+            str(config.model_call_timeout_secs * (config.model_call_retries + 1) + 60),
+            "--context-window",
+            str(config.context_window),
+            "--",
+            "--model",
+            "gym-policy",
+            "--max-iterations",
+            str(config.max_iterations),
+            "--max-retries",
+            str(config.max_retries),
+            "--max-tokens",
+            str(config.max_tokens),
+            "--cell-timeout",
+            str(config.cell_timeout_secs),
+            "--time-limit-secs",
+            str(int(config.time_limit_secs)),
+            "--validation-timeout-secs",
+            str(config.validation_timeout_secs),
+        ]
+        if config.append_only_history:
+            worker.append("--append-only-history")
+        return [str(SANDBOX_DIR / "isolate_episode.sh"), *worker] if config.isolate else worker
+
+    def environment(self, seed: dict[str, Any], socket_path: str) -> dict[str, str]:
+        """A clean environment: nothing from this server's environment reaches the agent."""
+        config = self._config
+        workspace = Path(seed["workspace"])
+        tmp = workspace / "task" / "tmp"
+        env = {
+            "PATH": SYSTEM_PATH,
+            "LANG": "C.UTF-8",
+            "HOME": str(tmp),
+            "DATA_DIR": str(seed.get("data_dir") or workspace / "data"),
+            "SUBMISSION_DIR": str(workspace / "submission"),
+            "CODE_DIR": str(workspace / "code"),
+            "LOGS_DIR": str(workspace / "logs"),
+            "NOOA_WORKING_DIR": str(workspace),
+            "NOOA_TASK_ROOT": str(workspace),
+            "NOOA_RUNS_ROOT": str(seed["runs_root"]),
+            "NOOA_TASK_TIMING_PATH": str(workspace / "logs" / "task_timing.json"),
+            "TMPDIR": str(tmp),
+            "TMP": str(tmp),
+            "TEMP": str(tmp),
+            "NOOA_APPEND_ONLY_HISTORY": "1" if config.append_only_history else "0",
+            "CUDA_VISIBLE_DEVICES": "-1",
+            "NVIDIA_VISIBLE_DEVICES": "none",
+            "PYTHONSAFEPATH": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HF_HUB_OFFLINE": "1",
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+            "NOOA_ISOLATE_PYTHON": config.python,
+        }
+        if config.isolate:
+            env["NOOA_LLM_SOCKET"] = socket_path
+            env["NOOA_RELAY_ADDRESS"] = f"tcp:127.0.0.1:{RELAY_PORT}"
+            if seed.get("stage_root") and seed.get("data_dir"):
+                env["NOOA_STAGE_ROOT"] = str(seed["stage_root"])
+                env["NOOA_DATA_ROOT"] = str(seed["data_dir"])
+            if self._hide_paths:
+                env["NOOA_HIDE_PATHS"] = ":".join(self._hide_paths)
+            if config.landlock:
+                env["NOOA_LANDLOCK"] = "1"
+                if config.landlock_read_only:
+                    env["NOOA_LANDLOCK_RO"] = ":".join(config.landlock_read_only)
+        else:
+            env["NOOA_RELAY_ADDRESS"] = f"unix:{socket_path}"
+        optional = {
+            "HF_HOME": config.hf_home,
+            "NOOA_SPLIT_QUEUE_DIR": config.gpu_queue_dir,
+            "NOOA_SHELL_INIT": config.shell_init,
+            "NOOA_VALIDATOR_PYTHON": config.validator_python,
+        }
+        env.update({name: value for name, value in optional.items() if value})
+        return env | config.extra_env
+
+    async def run(self, request: NOOARunRequest) -> NOOARunResult:
+        config = self._config
+        if "workspace" not in request.seed:
+            raise SandboxInfraError("the resources server's /seed_session returned no workspace")
+        workspace = Path(request.seed["workspace"])
+        state = RolloutLLMState(max_policy_calls=self._max_policy_calls)
+        trace = GymTraceHooks()
+        sampling_overrides = request.responses_create_params.model_dump(
+            include={"temperature", "top_p", "max_output_tokens"}, exclude_unset=True, exclude_none=True
+        )
+        llm = GymResponsesLLM(
+            server_client=self._server_client,
+            model_server_name=self._model_server_name,
+            model_url_path=request.model_url_path,
+            state=state,
+            cookies=request.model_cookies,
+            on_call=trace.on_model_call,
+            sampling_overrides=sampling_overrides,
+            windows=request.windows,
+        )
+        Path(config.socket_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        relay = LLMRelay(
+            llm=llm,
+            state=state,
+            socket_path=str(Path(config.socket_dir) / f"{uuid4().hex[:16]}.sock"),
+            call_timeout_secs=config.model_call_timeout_secs,
+            call_retries=config.model_call_retries,
+            windows=request.windows,
+        )
+
+        process: asyncio.subprocess.Process | None = None
+        failure: BaseException | None = None
+        await relay.start()
+        try:
+            with (workspace / "logs" / "worker.log").open("ab") as log:
+                process = await asyncio.create_subprocess_exec(
+                    *self.command(workspace),
+                    env=self.environment(request.seed, relay.socket_path),
+                    cwd=workspace,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            exited = asyncio.ensure_future(process.wait())
+            ended = asyncio.ensure_future(relay.terminal.wait())
+            try:
+                await asyncio.wait({exited, ended}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                exited.cancel()
+                ended.cancel()
+        except BaseException as error:  # noqa: BLE001 -- re-raised below with the partial episode
+            failure = error
+        finally:
+            if process is not None:
+                await self._stop(process)
+            await relay.stop()
+
+        reason, error_text, return_value = None, None, None
+        result_path = workspace / "logs" / "nooa-result.json"
+        if result_path.is_file():
+            try:
+                return_value = json.loads(result_path.read_text())
+            except (OSError, ValueError):
+                return_value = None
+        if relay.terminal_error is not None:
+            reason = termination_reason(relay.terminal_error)
+            error_text = f"{type(relay.terminal_error).__name__}: {relay.terminal_error}"
+        elif failure is None and process is not None:
+            calls = len(state.calls)
+            if calls == 0 and process.returncode != 0:
+                cause = "leak preflight failed" if process.returncode == PREFLIGHT_FAILED else "worker failed"
+                failure = SandboxInfraError(
+                    f"{cause} before the first model call (exit {process.returncode}; see {workspace}/logs)"
+                )
+            elif return_value is None:
+                # Not masked: the agent's own code can end its process.
+                reason = "worker_exited"
+                error_text = f"NOOA worker exited {process.returncode} without a result after {calls} model calls"
+
+        episode, trajectory = trace.project(
+            create_params=request.responses_create_params,
+            state=state,
+            task_id=request.task_id,
+            rollout_id=request.rollout_id,
+            default_model=self._model_server_name,
+        )
+        result = NOOARunResult(
+            episode=episode,
+            return_value=return_value,
+            model_cookies=request.model_cookies,
+            resource_cookies=request.resource_cookies,
+            termination_reason=reason,
+            termination_error=error_text,
+            trajectory=trajectory,
+        )
+        if failure is not None:
+            if isinstance(failure, asyncio.CancelledError):
+                failure.nooa_result = result  # as EmbeddedNOOARunner: the episode timeout reads it
+                raise failure
+            if not isinstance(failure, Exception):
+                raise failure
+            raise NOOARunFailure(failure, result) from failure
+        if relay.terminal_error is not None and reason is None:
+            # Transient model-server failure after the retries: infrastructure, masked.
+            raise NOOARunFailure(relay.terminal_error, result) from relay.terminal_error
+        return result
+
+    async def _stop(self, process: asyncio.subprocess.Process) -> None:
+        """TERM the worker's process group (the worker checkpoints), then KILL after a grace period."""
+        if process.returncode is not None:
+            return
+        for sig, wait in ((signal.SIGTERM, self._config.stop_grace_secs), (signal.SIGKILL, None)):
+            try:
+                os.killpg(process.pid, sig)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(asyncio.shield(process.wait()), wait)
+                return
+            except TimeoutError:
+                continue

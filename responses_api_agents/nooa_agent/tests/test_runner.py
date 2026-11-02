@@ -134,6 +134,7 @@ def make_runner(*, execution_mode: str = "embedded") -> tuple[EmbeddedNOOARunner
             "invocation_adapter": f"{__name__}:invoke",
             "execution_mode": execution_mode,
             "init_kwargs": {"label": "configured"},
+            **({"sandbox": {"python": "python3"}} if execution_mode == "sandboxed" else {}),
         }
     )
     client = MagicMock()

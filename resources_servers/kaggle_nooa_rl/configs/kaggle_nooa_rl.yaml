@@ -1,3 +1,7 @@
+# Window-level NOOA RL on Kaggle bank tasks: the resources server (trusted side: staging,
+# hashing, grading) and the sandboxed NOOA agent. Fill every ??? per deployment; no cluster
+# paths belong in this file. The policy model server must render history reasoning:
+#   ++policy_model.responses_api_models.vllm_model.chat_template_kwargs.truncate_history_thinking=false
 kaggle_nooa_rl:
   resources_servers:
     kaggle_nooa_rl:
@@ -5,8 +9,49 @@ kaggle_nooa_rl:
       domain: agent
       verified: false
       description: >-
-        Kaggle tasks for window-level NOOA RL. Hashes and grades the session's
-        submission.csv outside the sandbox (routes /submission_hash, /grade_submission).
+        Kaggle tasks for window-level NOOA RL. Stages the task, makes the episode workspace, and
+        hashes and grades the session's submission.csv outside the sandbox (routes
+        /submission_hash, /grade_submission).
       value: Window rewards for NOOA RL on Kaggle tasks
-      workspace_root: ???
-      private_root: ???
+      workspace_root: ???  # episode workspaces: <workspace_root>/episodes/<session>
+      private_root: ???  # hidden answers; only this server reads it
+      public_root: ???  # public bank: <public_root>/<task_id>/
+      descriptions_root: ???  # <descriptions_root>/<task_id>.md
+      stage_root: ???  # staged task data, built once per task (hard links)
+
+kaggle_nooa_rl_agent:
+  responses_api_agents:
+    nooa_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: kaggle_nooa_rl
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      window_rl: true
+      episode_registry_dir: ???  # hidden from every sandbox
+      # NOOA stops at 220 iterations; the rest is room for model-call retries.
+      max_policy_calls: 260
+      # Backstop above NOOA's own 12600 s active-time limit plus startup and preflight.
+      run_timeout_secs: 14400
+      nooa:
+        execution_mode: sandboxed
+        sandbox:
+          python: ???  # NOOA image interpreter, e.g. the image's nooa venv
+          isolate: true
+          landlock: true
+          preflight: true
+          gpu_queue_dir: null  # set to the GPU worker queue to enable self.gpu.run
+          hf_home: null
+          hide_paths: []
+          append_only_history: true
+          max_iterations: 220
+          max_retries: 30
+          max_tokens: 32768
+          cell_timeout_secs: 2400
+          time_limit_secs: 12600
+          validation_timeout_secs: 300
+          context_window: 131072
+          model_call_timeout_secs: 1800
+          model_call_retries: 2

@@ -53,6 +53,8 @@ class NOOARunRequest:
     task_id: str = "unknown"
     rollout_id: str = field(default_factory=lambda: uuid4().hex)
     windows: WindowRecorder | None = None
+    # The resources server's /seed_session reply (sandboxed mode reads the workspace from it).
+    seed: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
