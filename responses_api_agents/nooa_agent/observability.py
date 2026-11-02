@@ -260,9 +260,12 @@ class GymTraceHooks:
                     )
                 )
             else:
-                record = event.observation.model_copy(deep=True)
+                # The raw output is a live CodeAct value (it may hold modules, files, ...):
+                # it is serialized below, never deep-copied.
+                raw_output = event.observation.output
+                record = event.observation.model_copy(update={"output": None}).model_copy(deep=True)
                 invocation = invocations[record.invocation_id]
-                record.output = visible_outputs.get((record.invocation_id, record.tool_call_id), record.output)
+                record.output = visible_outputs.get((record.invocation_id, record.tool_call_id), raw_output)
                 if not any(
                     isinstance(item, NeMoGymResponseFunctionToolCall) and item.call_id == record.tool_call_id
                     for item in invocation.conversation

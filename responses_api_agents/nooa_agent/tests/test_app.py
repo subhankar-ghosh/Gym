@@ -31,6 +31,7 @@ from nemo_gym.base_resources_server import AggregateMetricsRequest
 from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessageForTraining,
     NeMoGymResponseOutputText,
 )
@@ -772,3 +773,33 @@ async def test_verifier_reply_does_not_drop_input_row_fields() -> None:
     agent, _ = make_agent()
     result = await agent.run(request(), Response(), body(agent_inputs={"customer": "alice"}))
     assert result.agent_inputs == {"customer": "alice"}
+
+
+@pytest.mark.asyncio
+async def test_budget_end_after_a_cell_holding_a_module_is_verified() -> None:
+    """A CodeAct cell's raw output may reference a module; projecting it must not deep-copy it."""
+    client = server_client()
+    calls = 0
+
+    async def post(*, server_name: str, url_path: str, json: Any = None, **_: Any) -> FakeHTTPResponse:
+        nonlocal calls
+        if server_name == "resources":
+            return FakeHTTPResponse(json | {"reward": 0.5} if url_path == "/verify" else {})
+        calls += 1
+        item = NeMoGymResponseFunctionToolCall(
+            id=f"fc-{calls}", call_id=f"call-{calls}", name="execute_python", arguments='{"code": "import os\\nx = os"}'
+        )
+        return FakeHTTPResponse(model_response(item, response_id=f"response-{calls}"))
+
+    object.__setattr__(client, "post", AsyncMock(side_effect=post))
+    nooa = {
+        "agent_class": "responses_api_agents.nooa_agent.task_agent:TaskAgent",
+        "invocation_adapter": "responses_api_agents.nooa_agent.task_agent:invoke_solve_task",
+    }
+    agent = NOOAAgent(config=config(nooa=nooa, max_policy_calls=3, run_timeout_secs=60), server_client=client)
+
+    result = await agent.run(request(), Response(), body())
+
+    assert NG_FAILURE_CLASS_KEY not in result.model_extra, result.model_extra.get("error")
+    assert result.model_extra[NOOA_TERMINATION_REASON_KEY] == "policy_budget_exceeded"
+    assert result.reward == 0.5
