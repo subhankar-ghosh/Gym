@@ -45,6 +45,9 @@ kaggle_nooa_rl_agent:
           preflight: true
           gpu_queue_dir: null  # set to the GPU worker queue to enable self.gpu.run
           hf_home: null
+          # The NOOA image's pre-staged torchvision weights (private writable copy in the sandbox).
+          extra_env:
+            TORCH_HOME: /home/logs/torch-cache
           hide_paths: []
           append_only_history: true
           max_iterations: 120

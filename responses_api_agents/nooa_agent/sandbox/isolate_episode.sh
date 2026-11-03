@@ -31,10 +31,11 @@
 #   the runs root (and /workspace/runs) is an empty tmpfs with only this task's
 #   run dir bound back at the same path. NOOA_SPLIT_QUEUE_DIR, if set, shows
 #   only this task's GPU queue (<queue>/tasks/<key>). /tmp, /dev/shm and HF_HOME
-#   are private (the bridge sockets in /tmp are bound back). A nested user
+#   are private (the bridge sockets in /tmp are bound back). TORCH_HOME is a
+#   private tmpfs with the image's pre-staged files bound back read-only. A nested user
 #   namespace locks these mounts, so the task cannot unmount them.
 # - NOOA_LANDLOCK=1: Landlock allowlist (landlock_exec.py): the task root, its
-#   queue view, /tmp, /dev, HF_HOME writable; system, /opt, repo scripts and
+#   queue view, /tmp, /dev, HF_HOME, TORCH_HOME writable; system, /opt, repo scripts and
 #   NOOA_DATA_ROOT read-only; nothing else. No Landlock -> refuse to run.
 set -euo pipefail
 
@@ -94,6 +95,21 @@ hide_other_runs() {
     [[ -z "$path" || ! -d "$path" ]] || mount -t tmpfs -o mode=755,size=1m nooa-hidden "$path"
   done
   mount --move "$stage/tmp" /tmp
+  # TORCH_HOME (the image sets one with pre-staged weights): a private tmpfs, with each
+  # pre-staged file bound back read-only at its path. Writable, nothing shared with siblings.
+  local torch="${TORCH_HOME:-}" file
+  if [[ -n "$torch" && -d "$torch" ]]; then
+    mkdir -p "$stage/torch"
+    mount --bind "$torch" "$stage/torch"
+    mount -t tmpfs -o mode=755 nooa-torch "$torch"
+    while IFS= read -r file; do
+      mkdir -p "$(dirname "$torch/$file")"
+      : >"$torch/$file"
+      mount --bind "$stage/torch/$file" "$torch/$file"
+      mount -o remount,bind,ro "$torch/$file"
+    done < <(cd "$stage/torch" && find . -type f)
+    umount "$stage/torch"
+  fi
   rm -rf "$stage"
   [[ -z "${HF_HOME:-}" || ! -d "$HF_HOME" ]] || mount -t tmpfs -o mode=755 nooa-hf "$HF_HOME"
   local validator_alias="${NOOA_VALIDATOR_ALIAS:-/home/validate_submission.sh}"  # Gym
@@ -187,6 +203,8 @@ case "${NOOA_ISOLATE_STAGE:-}" in
       for path in "${NOOA_TASK_ROOT:-}" "${NOOA_SPLIT_QUEUE_DIR:-}" "${HF_HOME:-}"; do
         [[ -z "$path" ]] || landlock+=(--rw "$path")
       done
+      # TORCH_HOME is private (writable) only in the task's mount namespace; else read-only.
+      [[ -z "${TORCH_HOME:-}" ]] || landlock+=("$([[ -n "${NOOA_TASK_ROOT:-}" ]] && echo --rw || echo --ro)" "$TORCH_HOME")
       landlock+=(--)
     fi
     exec /usr/bin/env -u NOOA_ISOLATE_STAGE "${landlock[@]}" "$@"
