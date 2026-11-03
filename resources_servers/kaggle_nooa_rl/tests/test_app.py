@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import hashlib
 import json
 import os
 from http.cookiejar import CookieJar
@@ -153,6 +154,22 @@ def test_seed_stages_task_data_once(tmp_path: Path, private_root: Path) -> None:
     assert all((workspace / name).is_dir() for name in ("code", "submission", "logs", "task/tmp"))
     assert not list((tmp_path / "stage").glob(".*"))  # no temporary dirs left
     assert client.post("/seed_session", json={"task_id": "../task-1"}).status_code == 400
+
+
+def test_sibling_sessions_of_one_task_are_isolated(tmp_path: Path, private_root: Path) -> None:
+    """GRPO groups run 4 episodes of one task at once. Each session gets its own workspace
+    (the sandbox's task root), grades only its own file, and so has its own GPU-queue key
+    (isolate_episode.sh queue_key: sha256 of the resolved task root, first 16 hex digits)."""
+    client = make_client(tmp_path, private_root)
+    seeded = [client.post("/seed_session", json={"task_id": "task-1"}) for _ in range(4)]
+    roots = [Path(seed.json()["workspace"]) for seed in seeded]
+    assert len(set(roots)) == 4
+    assert all(root.parent == tmp_path / "workspaces" / "episodes" for root in roots)
+    keys = {hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16] for root in roots}
+    assert len(keys) == 4
+    write_csv(roots[0] / "submission" / "submission.csv", TRUTH)
+    statuses = [client.post("/grade_submission", cookies=seed.cookies).json()["status"] for seed in seeded]
+    assert statuses == ["credit", "no_credit", "no_credit", "no_credit"]
 
 
 @pytest.mark.parametrize("plant", ["file_link", "dir_link", "fifo"])

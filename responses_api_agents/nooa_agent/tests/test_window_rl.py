@@ -178,6 +178,34 @@ async def test_window_mode_needs_an_episode_id() -> None:
     assert error.value.status_code == 400
 
 
+@pytest.mark.asyncio
+async def test_sibling_episodes_of_one_task_stay_separate(tmp_path: Path) -> None:
+    """GRPO groups: NeMo-RL starts episodes of one task with a shared task_group and their own
+    episode ids. Each is a separate episode (own registry entry, own resources seed), and its
+    windows echo the group."""
+    registry = tmp_path / "episodes"
+    agent = window_agent(
+        "BudgetAgent", FakeResources({"a": 0.5}), {2: "a"}, max_policy_calls=2, episode_registry_dir=str(registry)
+    )
+    results = [
+        await agent.run(request(), Response(), body(episode_id=episode_id, task_group="g1"))
+        for episode_id in ("sibling-1", "sibling-2")
+    ]
+
+    assert [(r.model_extra["episode_id"], r.model_extra["task_group"]) for r in results] == [
+        ("sibling-1", "g1"),
+        ("sibling-2", "g1"),
+    ]
+    posts = agent.server_client.post.call_args_list
+    seeds = [call.kwargs["json"] for call in posts if call.kwargs["url_path"] == "/seed_session"]
+    assert [(seed["episode_id"], seed["task_id"], seed["task_group"]) for seed in seeds] == [
+        ("sibling-1", "task-1", "g1"),
+        ("sibling-2", "task-1", "g1"),
+    ]
+    saved = sorted(json.loads(path.read_text())["episode_id"] for path in registry.glob("*.json"))
+    assert saved == ["sibling-1", "sibling-2"]
+
+
 class SteppedRunner:
     """Writes files "a", "b", "c" from the tools of calls 1-3; waits for the test between calls."""
 
