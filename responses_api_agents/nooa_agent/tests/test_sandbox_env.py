@@ -27,7 +27,8 @@ PYTHON = str(Path(sys.base_prefix) / "bin" / "python3")
 PROBE = 'import subprocess, sys; subprocess.run(["bash", "-c", sys.executable + " code/child.py"], check=True)'
 CHILD = f"""import json, os
 names = {sorted(CAPS)!r}
-print(json.dumps({{"env": {{k: os.environ.get(k) for k in names}}, "cpus": sorted(os.sched_getaffinity(0))}}))
+oom = int(open("/proc/self/oom_score_adj").read())
+print(json.dumps({{"env": {{k: os.environ.get(k) for k in names}}, "cpus": sorted(os.sched_getaffinity(0)), "oom": oom}}))
 """
 
 
@@ -71,3 +72,4 @@ def run_probe(runs: Path, pinned: bool) -> None:
     seen = json.loads(result.stdout.strip().splitlines()[-1])
     assert seen["env"] == CAPS
     assert seen["cpus"] == ([cpu] if pinned else sorted(os.sched_getaffinity(0)))
+    assert seen["oom"] == 500  # agent code is the OOM killer's first choice

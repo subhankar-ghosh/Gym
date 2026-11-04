@@ -16,6 +16,8 @@
 #   can trust it to show a gpu.run job only this episode's data.
 # - NOOA_CPU_LIST (e.g. 20,21,22): the whole sandbox runs under taskset on these CPUs (the
 #   episode's CPU slot, cpu_slots.py); no taskset in the image -> unpinned, with a warning.
+# - oom_score_adj 500: on memory pressure (a Slurm step limit or the whole node) the kernel
+#   kills agent code before the Gym servers or the trainer.
 #
 # Give one worker-local task a private PID namespace.
 #
@@ -170,6 +172,7 @@ case "${NOOA_ISOLATE_STAGE:-}" in
       fi
       ns_args+=(--mount)
     fi
+    echo 500 >/proc/self/oom_score_adj 2>/dev/null || echo "could not raise oom_score_adj" >&2  # Gym
     pin=()  # Gym: the episode's CPU slot, inherited by every process in the sandbox
     if [[ -n "${NOOA_CPU_LIST:-}" ]]; then
       if command -v taskset >/dev/null; then

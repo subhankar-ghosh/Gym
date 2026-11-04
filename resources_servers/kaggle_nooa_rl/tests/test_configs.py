@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+from pathlib import Path
+
+from omegaconf import OmegaConf
+
+from responses_api_agents.nooa_agent.config import NOOASandboxConfig
+from responses_api_agents.nooa_agent.cpu_slots import cpu_slots, parse_cpu_list
+
+
+CONFIGS = Path(__file__).resolve().parents[1] / "configs"
+
+
+def agent(file: str, name: str) -> dict:
+    return OmegaConf.to_container(OmegaConf.load(CONFIGS / file)[name].responses_api_agents.nooa_agent)
+
+
+def test_node_a_agent_is_the_node_b_agent_with_its_own_cpu_layout() -> None:
+    node_b = agent("kaggle_nooa_rl.yaml", "kaggle_nooa_rl_agent")
+    node_a = agent("kaggle_nooa_rl_agent_node_a.yaml", "kaggle_nooa_rl_agent_a")
+    pin_b = node_b["nooa"]["sandbox"].pop("cpu_pinning")
+    pin_a = node_a["nooa"]["sandbox"].pop("cpu_pinning")
+    assert node_a == node_b
+    assert {**pin_a, "reserved_cpus": None} == {**pin_b, "reserved_cpus": None}
+    # 128-CPU nodes: 36 episodes on B, 28 on A (= max_inflight_prompts 64).
+    slots = [len(cpu_slots(set(range(128)), parse_cpu_list(p["reserved_cpus"]), 3)) for p in (pin_b, pin_a)]
+    assert slots == [36, 28]
+    NOOASandboxConfig(**{**node_a["nooa"]["sandbox"], "python": "/x", "cpu_pinning": pin_a})

@@ -1,0 +1,61 @@
+# A second nooa_agent for the trainer node's idle CPUs (window RL, 2 nodes). The same agent as
+# kaggle_nooa_rl_agent in kaggle_nooa_rl.yaml (keep in sync; a test checks it) apart from the
+# CPU layout and its own episode registry dir. NeMo-RL spreads episodes over both with
+# grpo.window_rl.agent_routes. Started outside Ray on node A, with a Slurm memory limit.
+kaggle_nooa_rl_agent_a:
+  responses_api_agents:
+    nooa_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: kaggle_nooa_rl
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      window_rl: true
+      # Its own dir: an agent server closes the unfinished episodes in its dir at startup.
+      episode_registry_dir: ???  # hidden from every sandbox
+      # Rollout caps = eval caps: NOOA stops at 120 iterations (and 12600 s = 3.5 h active
+      # time); the rest is room for model-call retries.
+      max_policy_calls: 160
+      # Backstop above NOOA's own 12600 s active-time limit plus startup and preflight.
+      run_timeout_secs: 14400
+      nooa:
+        execution_mode: sandboxed
+        sandbox:
+          python: ???  # NOOA image interpreter, e.g. the image's nooa venv
+          isolate: true
+          landlock: true
+          preflight: true
+          gpu_queue_dir: null  # set to the GPU worker queue to enable self.gpu.run
+          hf_home: null
+          # The NOOA image's pre-staged torchvision weights (private writable copy in the sandbox).
+          extra_env:
+            TORCH_HOME: /home/logs/torch-cache
+            # Thread caps: without them every LightGBM/XGBoost/BLAS call starts one thread per
+            # node CPU, and 64 episodes put ~9 runnable threads on each CPU. joblib/loky
+            # (sklearn n_jobs=-1, LightGBM n_jobs=None) also follow the CPU pinning below.
+            OMP_NUM_THREADS: "2"
+            MKL_NUM_THREADS: "2"
+            OPENBLAS_NUM_THREADS: "2"
+            NUMEXPR_MAX_THREADS: "2"
+            VECLIB_MAXIMUM_THREADS: "2"
+            LOKY_MAX_CPU_COUNT: "2"
+          # Node A (trainer node): CPUs 0-35 stay with Megatron, Ray and the OS, 120-127 with
+          # the GPU-queue workers; 36-119 = 28 slots of 3.
+          cpu_pinning:
+            cpus_per_episode: 3
+            reserved_cpus: "0-35,120-127"
+            max_episodes_per_slot: 2
+            lock_dir: /dev/shm/nooa-cpu-slots
+          hide_paths: []
+          append_only_history: true
+          max_iterations: 120
+          max_retries: 30
+          max_tokens: 32768
+          cell_timeout_secs: 2400
+          time_limit_secs: 12600
+          validation_timeout_secs: 300
+          context_window: 114688
+          model_call_timeout_secs: 1800
+          model_call_retries: 2
