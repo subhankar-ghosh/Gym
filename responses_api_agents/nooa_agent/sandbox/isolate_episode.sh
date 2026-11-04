@@ -14,6 +14,8 @@
 # - with NOOA_SPLIT_QUEUE_DIR, the episode's data dir is written to <queue>/data_dirs/<key>
 #   before the sandbox starts; the sandbox sees only <queue>/tasks/<key>, so the GPU worker pool
 #   can trust it to show a gpu.run job only this episode's data.
+# - NOOA_CPU_LIST (e.g. 20,21,22): the whole sandbox runs under taskset on these CPUs (the
+#   episode's CPU slot, cpu_slots.py); no taskset in the image -> unpinned, with a warning.
 #
 # Give one worker-local task a private PID namespace.
 #
@@ -168,7 +170,15 @@ case "${NOOA_ISOLATE_STAGE:-}" in
       fi
       ns_args+=(--mount)
     fi
-    exec "$unshare_bin" "${ns_args[@]}" /usr/bin/env NOOA_TASK_PID_NAMESPACE_ACTIVE=1 \
+    pin=()  # Gym: the episode's CPU slot, inherited by every process in the sandbox
+    if [[ -n "${NOOA_CPU_LIST:-}" ]]; then
+      if command -v taskset >/dev/null; then
+        pin=(taskset --cpu-list "$NOOA_CPU_LIST")
+      else
+        echo "taskset not found; running unpinned" >&2
+      fi
+    fi
+    exec "${pin[@]}" "$unshare_bin" "${ns_args[@]}" /usr/bin/env NOOA_TASK_PID_NAMESPACE_ACTIVE=1 \
       NOOA_ISOLATE_STAGE=setup "${env_args[@]}" /bin/bash "$self" "$@"
     ;;
   setup)

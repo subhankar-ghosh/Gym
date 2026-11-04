@@ -42,6 +42,7 @@ from uuid import uuid4
 
 from nemo_gym.server_utils import ServerClient
 from responses_api_agents.nooa_agent.config import NOOASandboxConfig
+from responses_api_agents.nooa_agent.cpu_slots import CpuSlot, acquire_cpu_slot
 from responses_api_agents.nooa_agent.gym_llm import GymResponsesLLM, RolloutLLMState
 from responses_api_agents.nooa_agent.llm_relay import LLMRelay, termination_reason
 from responses_api_agents.nooa_agent.observability import GymTraceHooks
@@ -123,8 +124,11 @@ class SandboxedNOOARunner:
             worker.append("--append-only-history")
         return [str(SANDBOX_DIR / "isolate_episode.sh"), *worker] if config.isolate else worker
 
-    def environment(self, seed: dict[str, Any], socket_path: str) -> dict[str, str]:
-        """A clean environment: nothing from this server's environment reaches the agent."""
+    def environment(self, seed: dict[str, Any], socket_path: str, cpu_list: str | None = None) -> dict[str, str]:
+        """A clean environment: nothing from this server's environment reaches the agent.
+
+        ``cpu_list``: the episode's CPU slot; isolate_episode.sh pins the sandbox to it.
+        """
         config = self._config
         workspace = Path(seed["workspace"])
         tmp = workspace / "task" / "tmp"
@@ -170,6 +174,7 @@ class SandboxedNOOARunner:
         optional = {
             "HF_HOME": config.hf_home,
             "NOOA_SPLIT_QUEUE_DIR": config.gpu_queue_dir,
+            "NOOA_CPU_LIST": cpu_list,  # used by isolate_episode.sh
             "NOOA_SHELL_INIT": config.shell_init,
             "NOOA_VALIDATOR_PYTHON": config.validator_python,
         }
@@ -212,12 +217,15 @@ class SandboxedNOOARunner:
 
         process: asyncio.subprocess.Process | None = None
         failure: BaseException | None = None
+        cpu_slot: CpuSlot | None = None
         await relay.start()
         try:
+            if config.cpu_pinning is not None:
+                cpu_slot = acquire_cpu_slot(config.cpu_pinning)
             with (workspace / "logs" / "worker.log").open("ab") as log:
                 process = await asyncio.create_subprocess_exec(
                     *self.command(request.seed),
-                    env=self.environment(request.seed, relay.socket_path),
+                    env=self.environment(request.seed, relay.socket_path, cpu_slot and cpu_slot.cpu_list),
                     cwd=workspace,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=log,
@@ -241,8 +249,13 @@ class SandboxedNOOARunner:
         except BaseException as error:  # noqa: BLE001 -- re-raised below with the partial episode
             failure = error
         finally:
-            if process is not None:
-                await self._stop(process)
+            try:
+                if process is not None:
+                    await self._stop(process)
+            finally:
+                if cpu_slot is not None:
+                    # After the stop: the sandbox (PID namespace, --kill-child) is gone.
+                    cpu_slot.release()
             await relay.stop()
 
         reason, error_text, return_value = None, None, None

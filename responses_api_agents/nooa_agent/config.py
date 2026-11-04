@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from nemo_gym.base_responses_api_agent import BaseResponsesAPIAgentConfig
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
 from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
+from responses_api_agents.nooa_agent.cpu_slots import CpuPinningConfig
 
 
 NOOAInvocationAdapter = Callable[
@@ -59,6 +60,8 @@ class NOOASandboxConfig(BaseModel):
     shell_init: str | None = None  # default: activate the image's conda `agent` env
     validator_python: str | None = None  # default: the image's conda `agent` python
     extra_env: dict[str, str] = Field(default_factory=dict)
+    # Dedicated CPUs per episode (taskset in isolate_episode.sh); None runs unpinned.
+    cpu_pinning: CpuPinningConfig | None = None
     stop_grace_secs: float = Field(default=15, gt=0)
     # NOOA settings, RL mode (pilot values).
     append_only_history: bool = True

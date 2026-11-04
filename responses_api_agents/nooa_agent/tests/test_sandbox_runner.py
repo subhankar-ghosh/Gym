@@ -30,6 +30,7 @@ from nemo_gym.openai_utils import NeMoGymResponseFunctionToolCall
 from nemo_gym.rollout_collection import NG_FAILURE_CLASS_KEY
 from responses_api_agents.nooa_agent.app import NOOA_TERMINATION_REASON_KEY, NOOAAgent
 from responses_api_agents.nooa_agent.config import NOOASandboxConfig
+from responses_api_agents.nooa_agent.cpu_slots import CpuPinningConfig, acquire_cpu_slot
 from responses_api_agents.nooa_agent.sandbox_runner import SANDBOX_DIR, SandboxedNOOARunner
 from responses_api_agents.nooa_agent.tests.test_app import FakeHTTPResponse, body, config, request, server_client
 from responses_api_agents.nooa_agent.tests.test_gym_llm import model_response
@@ -206,6 +207,24 @@ async def test_episode_timeout_stops_the_worker(tmp_path, monkeypatch) -> None:
     assert not (kaggle.workspace / "logs" / "nooa-result.json").exists()
 
 
+@pytest.mark.asyncio
+async def test_each_episode_holds_a_cpu_slot_until_its_worker_is_stopped(tmp_path, monkeypatch) -> None:
+    pinning = {"cpus_per_episode": 1, "lock_dir": str(tmp_path / "cpu-locks")}
+    agent, kaggle, _ = sandboxed_agent(
+        tmp_path, monkeypatch, {"calls": [{"write": "a"}]}, sandbox={"cpu_pinning": pinning}
+    )
+    first_cpu = str(min(os.sched_getaffinity(0)))
+
+    await all_windows(agent)
+
+    env = json.loads((kaggle.workspace / "logs" / "fake_env.json").read_text())
+    assert env["NOOA_CPU_LIST"] == first_cpu
+    # Released when the episode ended: the next episode gets the same slot.
+    slot = acquire_cpu_slot(CpuPinningConfig(**pinning))
+    assert slot.cpu_list == first_cpu
+    slot.release()
+
+
 def test_isolated_command_and_environment(monkeypatch) -> None:
     monkeypatch.setenv("WANDB_API_KEY", "secret")
     sandbox = NOOASandboxConfig(python="/opt/nooa-venv/bin/python", gpu_queue_dir="/q", hide_paths=["/private"])
@@ -220,6 +239,8 @@ def test_isolated_command_and_environment(monkeypatch) -> None:
         "hide_paths": ["/bank/private", "/reg"],
     }
     env = runner.environment(seed, "/tmp/nooa-relay/x.sock")
+    assert "NOOA_CPU_LIST" not in env
+    assert runner.environment(seed, "/tmp/nooa-relay/x.sock", "4,5,6")["NOOA_CPU_LIST"] == "4,5,6"
     assert "WANDB_API_KEY" not in env and not any("TOKEN" in name or "SECRET" in name for name in env)
     assert env["NOOA_LLM_SOCKET"] == "/tmp/nooa-relay/x.sock" and env["NOOA_LANDLOCK"] == "1"
     assert (env["NOOA_STAGE_ROOT"], env["NOOA_DATA_ROOT"], env["DATA_DIR"]) == ("/stage", "/stage/t", "/stage/t")

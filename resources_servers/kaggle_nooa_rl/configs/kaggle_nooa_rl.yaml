@@ -48,6 +48,24 @@ kaggle_nooa_rl_agent:
           # The NOOA image's pre-staged torchvision weights (private writable copy in the sandbox).
           extra_env:
             TORCH_HOME: /home/logs/torch-cache
+            # Thread caps: without them every LightGBM/XGBoost/BLAS call starts one thread per
+            # node CPU, and 64 episodes put ~9 runnable threads on each CPU. joblib/loky
+            # (sklearn n_jobs=-1, LightGBM n_jobs=None) also follow the CPU pinning below.
+            OMP_NUM_THREADS: "2"
+            MKL_NUM_THREADS: "2"
+            OPENBLAS_NUM_THREADS: "2"
+            NUMEXPR_MAX_THREADS: "2"
+            VECLIB_MAXIMUM_THREADS: "2"
+            LOKY_MAX_CPU_COUNT: "2"
+          # Dedicated CPUs per episode (taskset), as in the data-generation pipeline. Node B:
+          # 128 CPUs - 20 reserved (4 TP2 vLLM servers, Gym head/policy_model, kaggle_nooa_rl,
+          # nooa_agent, Ray) = 36 slots of 3. Extra episodes share a slot (2 per slot), then run
+          # unpinned.
+          cpu_pinning:
+            cpus_per_episode: 3
+            reserved_cpus: "0-19"
+            max_episodes_per_slot: 2
+            lock_dir: /dev/shm/nooa-cpu-slots
           hide_paths: []
           append_only_history: true
           max_iterations: 120

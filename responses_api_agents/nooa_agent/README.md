@@ -102,6 +102,9 @@ worker process (`sandbox/worker.py`, the NOOA image's interpreter), started by `
   writes the episode's data dir to `<queue>/data_dirs/<key>` (outside the sandbox's queue view), so the GPU
   worker pool can show a gpu.run job only that dir. After each turn the worker saves a NOOA snapshot
   (`logs/nooa-agent-state.sqlite3`), `turns_completed` and the submission history.
+- `cpu_pinning` gives each episode its own `cpus_per_episode` CPUs (taskset; `reserved_cpus` are left to
+  the node's servers). Slots are held through lock files in `lock_dir` (node-local), so a crash frees them.
+  Thread caps (`OMP_NUM_THREADS` etc.) go in `extra_env`.
 - The policy model server needs `chat_template_kwargs: {truncate_history_thinking: false}`.
 
 Vendored from the mlebench-nemo00agents repo (keep in sync): `leak_preflight.py`, `landlock_exec.py`,
