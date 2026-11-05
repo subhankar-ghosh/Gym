@@ -54,9 +54,13 @@ kaggle_nooa_rl_agent_a:
           max_retries: 30
           max_tokens: 32768
           cell_timeout_secs: 2400
-          # Window RL only (not an eval cap): a shell/GPU command stops at 600 s and a cell at
-          # 630 s. Cells over 600 s were 5% of SFT cells but 69% of their code time.
-          max_command_secs: 600
+          # Window RL command caps (not eval caps yet). A shell command stops at 1200 s. A GPU
+          # command gets 3600 s of run time from its start on the GPU, after up to 1800 s in the
+          # queue. The cell timeout is then derived (1800 + 3600 + 20 + 30 = 5450 s) and
+          # cell_timeout_secs is not used.
+          max_shell_secs: 1200
+          max_gpu_secs: 3600
+          max_gpu_queue_secs: 1800
           time_limit_secs: 12600
           validation_timeout_secs: 300
           context_window: 114688

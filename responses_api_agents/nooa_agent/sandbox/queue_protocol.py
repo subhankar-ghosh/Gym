@@ -76,7 +76,11 @@ def new_request(
     task_root: Path,
     environment: dict[str, str],
     timeout: float,
+    queue_wait: float = 0.0,
 ) -> dict[str, Any]:
+    """``queue_wait`` (Gym change): extra seconds the job may wait in the queue. The worker
+    pool runs ``min(timeout_secs, deadline - start)``, so a job that starts within
+    ``queue_wait`` gets its whole ``timeout`` of run time, counted from its start."""
     if not command or len(command) > MAX_COMMAND_CHARS:
         raise ValueError("GPU command must be nonempty and at most 1,000,000 characters")
     if stdin is not None and len(stdin) > MAX_STDIN_CHARS:
@@ -94,7 +98,7 @@ def new_request(
         "environment": environment,
         "timeout_secs": float(timeout),
         "created_at": now,
-        "deadline": now + float(timeout),
+        "deadline": now + float(queue_wait) + float(timeout),
     }
 
 

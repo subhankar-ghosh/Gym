@@ -266,17 +266,25 @@ def test_isolated_command_and_environment(monkeypatch) -> None:
     assert tail[tail.index("--cell-timeout") + 1] == "2400" and "--max-command-secs" not in command
 
 
-def test_max_command_secs_reaches_the_worker_and_lowers_the_cell_timeout() -> None:
+def test_command_caps_reach_the_worker_and_set_the_cell_timeout() -> None:
     def command(**limits: float) -> list[str]:
         sandbox = NOOASandboxConfig(python="/opt/nooa/bin/python", preflight=False, **limits)
         runner = SandboxedNOOARunner(sandbox=sandbox, server_client=None, model_server_name="m", max_policy_calls=1)
         return runner.command({"workspace": "/runs/episodes/e1", "runs_root": "/runs"})
 
-    capped = command(max_command_secs=600)
-    own, tail = capped[: capped.index("--")], capped[capped.index("--") + 1 :]
-    assert own[own.index("--max-command-secs") + 1] == "600.0"  # a worker option, before "--"
-    assert tail[tail.index("--cell-timeout") + 1] == "630.0"  # 600 + CELL_GRACE_SECS
-    # A cell timeout already below the cap is kept.
-    low = command(max_command_secs=600, cell_timeout_secs=100)
-    assert low[low.index("--cell-timeout") + 1] == "100.0"
-    assert all(os.path.exists(SANDBOX_DIR / name) for name in ("isolate_episode.sh", "net_bridge.py", "leak_preflight.py"))
+    def split(command: list[str]) -> tuple[list[str], dict[str, str]]:
+        own, tail = command[: command.index("--")], command[command.index("--") + 1 :]
+        return own, {"cell": tail[tail.index("--cell-timeout") + 1]}
+
+    own, tail = split(command(max_shell_secs=1200, max_gpu_secs=3600, max_gpu_queue_secs=1800))
+    # Worker options, before "--".
+    assert own[own.index("--max-shell-secs") + 1] == "1200.0"
+    assert own[own.index("--max-gpu-secs") + 1] == "3600.0" and own[own.index("--max-gpu-queue-secs") + 1] == "1800.0"
+    # A cell waiting on a GPU job is never cut: queue 1800 + run 3600 + client grace 20 + 30.
+    assert tail["cell"] == "5450.0"
+    # Shell cap only: the cell may run the longest shell command plus 30 s.
+    own, tail = split(command(max_shell_secs=1200))
+    assert "--max-gpu-secs" not in own and tail["cell"] == "1230.0"
+    # No caps: cell_timeout_secs, unchanged.
+    own, tail = split(command(cell_timeout_secs=100))
+    assert "--max-shell-secs" not in own and tail["cell"] == "100.0"

@@ -27,6 +27,7 @@ def test_node_a_agent_is_the_node_b_agent_with_its_own_cpu_layout() -> None:
     assert pin_b["cpus_per_episode"] == 2 and node_b["nooa"]["sandbox"]["extra_env"]["OMP_NUM_THREADS"] == "2"
     slots = [len(cpu_slots(set(range(128)), parse_cpu_list(p["reserved_cpus"]), 2)) for p in (pin_b, pin_a)]
     assert slots == [54, 42]
-    # Commands stop at 600 s, cells at 630 s (window RL only).
-    assert node_b["nooa"]["sandbox"]["max_command_secs"] == 600
+    # Window RL caps: shell 1200 s; GPU 3600 s of run time after up to 1800 s in the queue.
+    sandbox = node_b["nooa"]["sandbox"]
+    assert (sandbox["max_shell_secs"], sandbox["max_gpu_secs"], sandbox["max_gpu_queue_secs"]) == (1200, 3600, 1800)
     NOOASandboxConfig(**{**node_a["nooa"]["sandbox"], "python": "/x", "cpu_pinning": pin_a})

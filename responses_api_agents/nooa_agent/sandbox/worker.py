@@ -62,22 +62,45 @@ _shutdown_signal: int | None = None
 PREFLIGHT_FAILED = 3
 VALIDATION_SCRIPT = HERE / "validate_submission.sh"
 GPU_ENABLED = bool(os.environ.get("NOOA_SPLIT_QUEUE_DIR"))
-# --max-command-secs (Gym change): the most any self.shell.run / self.gpu.run command may run;
-# a larger timeout= is lowered to it. None: no cap. The Gym runner also lowers the cell timeout.
-MAX_COMMAND_SECS: float | None = None
+# Command caps (Gym change; None: no cap). A larger model-chosen timeout= is lowered to them.
+# --max-shell-secs: one self.shell.run command. --max-gpu-secs: one self.gpu.run command's run
+# time, counted from its start on the GPU; --max-gpu-queue-secs: how long it may wait for one.
+# The Gym runner sets the cell timeout from these.
+MAX_SHELL_SECS: float | None = None
+MAX_GPU_SECS: float | None = None
+MAX_GPU_QUEUE_SECS: float = 0.0
 
 
-def capped_timeout(timeout: float) -> float:
-    return timeout if MAX_COMMAND_SECS is None else min(timeout, MAX_COMMAND_SECS)
+def capped(timeout: float, cap: float | None) -> float:
+    return timeout if cap is None else min(timeout, cap)
 
 
-def command_limit_note(what: str) -> str:
-    """Told to the model when the cap stopped its work."""
-    gpu = ", or run CUDA training (PyTorch) with self.gpu.run" if GPU_ENABLED else ""
+def gpu_hint() -> str:
+    if not (GPU_ENABLED and MAX_GPU_SECS is not None):
+        return ""
     return (
-        f"\n[{what} Each command may run at most {MAX_COMMAND_SECS:.0f}s (a larger timeout= is "
-        "lowered to that), so this work did not finish. Make the next run lighter: fewer folds, "
-        f"rows, features or boosting rounds, early stopping, results saved to files{gpu}.]"
+        f" Heavy training belongs on self.gpu.run (up to {MAX_GPU_SECS:.0f}s of GPU time): PyTorch, "
+        "XGBoost with device='cuda', CatBoost with task_type='GPU'."
+    )
+
+
+def shell_limit_note(limit: float) -> str:
+    """Told to the model when the shell cap killed its command."""
+    return (
+        f"\n[Command killed after its {limit:.0f}s timeout; it did not finish. self.shell.run "
+        f"commands run at most {MAX_SHELL_SECS:.0f}s (a larger timeout= is lowered to that). "
+        "Make CPU runs lighter: fewer folds, rows, features or boosting rounds, early stopping, "
+        f"results saved to files.{gpu_hint()}]"
+    )
+
+
+def gpu_limit_note() -> str:
+    """Told to the model when a GPU command ran out of time."""
+    return (
+        f"\n[GPU command stopped; it did not finish. self.gpu.run commands run at most "
+        f"{MAX_GPU_SECS:.0f}s on the GPU, counted from when the job starts (queue wait is not "
+        f"counted, up to {MAX_GPU_QUEUE_SECS:.0f}s). Make it shorter: fewer epochs, a smaller "
+        "model or input size, early stopping, checkpoints saved to files.]"
     )
 
 
@@ -262,7 +285,7 @@ class VisibleFailureShellTools(ShellTools):
     """Expose command stderr even when CodeAct prints only ``result.stdout``."""
 
     async def run(self, command: str, *, stdin: str | None = None, timeout: float = 30.0) -> ShellResult:
-        limit = capped_timeout(timeout)
+        limit = capped(timeout, MAX_SHELL_SECS)
         started = time.monotonic()
         try:
             result = await super().run(command, stdin=stdin, timeout=limit)
@@ -278,8 +301,8 @@ class VisibleFailureShellTools(ShellTools):
         stdout = result.stdout
         if result.returncode != 0 and result.stderr:
             stdout += f"\n[Shell command exited {result.returncode}; stderr follows]\n{result.stderr}"
-        if MAX_COMMAND_SECS is not None and result.returncode == 124 and time.monotonic() - started >= limit:
-            stdout += command_limit_note(f"Command killed after its {limit:.0f}s timeout.")
+        if MAX_SHELL_SECS is not None and result.returncode == 124 and time.monotonic() - started >= limit:
+            stdout += shell_limit_note(limit)
         if stdout == result.stdout:
             return result
         return ShellResult(
@@ -291,7 +314,7 @@ class VisibleFailureShellTools(ShellTools):
 
 
 class CellLimitErrorFormatter:
-    """NOOA's cell error text, plus the command cap note when the cell deadline killed the cell."""
+    """NOOA's cell error text, plus a note on the limits when the cell deadline killed the cell."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
@@ -302,7 +325,11 @@ class CellLimitErrorFormatter:
         else:
             text = self._inner.format(error, code, line_offset=line_offset)
         if isinstance(error, TimeoutError):
-            text += command_limit_note("The cell was stopped at its deadline.")
+            limits = f"self.shell.run commands run at most {MAX_SHELL_SECS:.0f}s" if MAX_SHELL_SECS else ""
+            text += (
+                f"\n[The cell was stopped at its deadline; its work did not finish. {limits}. "
+                f"Run one long command per cell and keep each run inside its limit.{gpu_hint()}]"
+            )
         return text
 
 
@@ -340,12 +367,19 @@ def build_sandbox_task(*args: object, **kwargs: object) -> str:
         from split_prompt import rewrite_split_execution_instructions
 
         task = rewrite_split_execution_instructions(task)
-    if MAX_COMMAND_SECS is not None:
-        task += (
-            "\nCOMMAND TIME LIMIT\n==================\n"
-            f"- Each self.shell.run / self.gpu.run command stops after at most {MAX_COMMAND_SECS:.0f}s "
-            "(a larger timeout= is lowered to that). Size every run to finish inside it.\n"
-        )
+    if MAX_SHELL_SECS is not None or MAX_GPU_SECS is not None:
+        task += "\nCOMMAND TIME LIMITS\n===================\n"
+        if MAX_SHELL_SECS is not None:
+            task += f"- self.shell.run (CPU): at most {MAX_SHELL_SECS:.0f}s per command; a larger timeout= is lowered to it.\n"
+        if GPU_ENABLED and MAX_GPU_SECS is not None:
+            task += (
+                f"- self.gpu.run (GPU): at most {MAX_GPU_SECS:.0f}s of run time per command, counted from when "
+                f"the job starts on the GPU; queue wait is not counted (at most {MAX_GPU_QUEUE_SECS:.0f}s).\n"
+                "- Heavy training belongs on self.gpu.run: PyTorch, XGBoost with device='cuda', CatBoost "
+                "with task_type='GPU' (LightGBM has no GPU build here). Keep self.shell.run for "
+                "inspection, features, validation and light CPU models.\n"
+            )
+        task += "- Size every run to finish inside its limit.\n"
     return task
 
 
@@ -407,7 +441,7 @@ class SandboxBenchAgent(PackagedBenchAgent):
             prefix=True,
         )
         self.context_manager["mle_execution_contract"] = contract
-        if MAX_COMMAND_SECS is not None:
+        if MAX_SHELL_SECS is not None or MAX_GPU_SECS is not None:
             self._codeact_strategy.error_formatter = CellLimitErrorFormatter(self._codeact_strategy.error_formatter)
         self._configured_total_iterations = configured_iterations
         self._configured_active_time_limit = configured_time_limit
@@ -579,14 +613,24 @@ class SandboxBenchAgent(PackagedBenchAgent):
         if GPU_ENABLED:
             from remote_gpu_shell import RemoteGpuShell
 
-            self.gpu = RemoteGpuShell(cwd)
-            if MAX_COMMAND_SECS is not None:
+            # The job's run time counts from its start on the GPU: it may first wait up to
+            # MAX_GPU_QUEUE_SECS (see queue_protocol.new_request).
+            self.gpu = RemoteGpuShell(cwd, max_queue_wait_secs=MAX_GPU_QUEUE_SECS if MAX_GPU_SECS else 0.0)
+            if MAX_GPU_SECS is not None:
                 gpu_run = self.gpu.run
 
                 async def capped_gpu_run(command: str, *, stdin: str | None = None, timeout: float = 30.0):
                     # Lowered here, not left to the cell deadline: the GPU worker kills the job
                     # at its own deadline, and a cancelled client would leave it running.
-                    return await gpu_run(command, stdin=stdin, timeout=capped_timeout(timeout))
+                    result = await gpu_run(command, stdin=stdin, timeout=capped(timeout, MAX_GPU_SECS))
+                    if getattr(result, "returncode", None) != 124:
+                        return result
+                    return ShellResult(
+                        stdout=result.stdout + gpu_limit_note(),
+                        stderr=result.stderr,
+                        returncode=result.returncode,
+                        matches=None,
+                    )
 
                 self.gpu.run = capped_gpu_run
             tools.append(RemoteGpuShell)
@@ -659,7 +703,7 @@ async def run_with_shutdown(args: object) -> dict[str, object]:
 
 
 def main() -> None:
-    global MAX_COMMAND_SECS
+    global MAX_SHELL_SECS, MAX_GPU_SECS, MAX_GPU_QUEUE_SECS
     # Worker-only options come before "--"; the rest are nooa_bench.mlebench_adapter options.
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
@@ -667,8 +711,11 @@ def main() -> None:
     preflight_args = json.loads(own[own.index("--preflight-args") + 1]) if "--preflight-args" in own else None
     relay_timeout = float(own[own.index("--relay-timeout") + 1]) if "--relay-timeout" in own else 7200.0
     context_window = int(own[own.index("--context-window") + 1]) if "--context-window" in own else None
-    if "--max-command-secs" in own:
-        MAX_COMMAND_SECS = float(own[own.index("--max-command-secs") + 1])
+    if "--max-shell-secs" in own:
+        MAX_SHELL_SECS = float(own[own.index("--max-shell-secs") + 1])
+    if "--max-gpu-secs" in own:
+        MAX_GPU_SECS = float(own[own.index("--max-gpu-secs") + 1])
+        MAX_GPU_QUEUE_SECS = float(own[own.index("--max-gpu-queue-secs") + 1])
     # NOOA's cells and shell start here, so relative paths (code/solution.py) land in the workspace.
     os.chdir(working_dir)
     # Before any agent code exists: take the token off stdin, then protect this process.

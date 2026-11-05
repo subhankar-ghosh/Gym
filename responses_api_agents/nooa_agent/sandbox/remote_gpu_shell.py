@@ -132,6 +132,7 @@ async def submit_gpu_request(
     stdin: str | None = None,
     timeout: float = 30.0,
     environment: dict[str, str] | None = None,
+    queue_wait: float = 0.0,
 ) -> dict[str, object]:
     queue_dir = queue_dir.resolve()
     runs_root = runs_root.resolve()
@@ -147,6 +148,7 @@ async def submit_gpu_request(
         task_root=task_root,
         environment=environment or {},
         timeout=timeout,
+        queue_wait=queue_wait,
     )
     paths = request_paths(queue_dir, str(request["request_id"]))
     timing = get_task_timing()
@@ -209,8 +211,10 @@ class RemoteGpuShell:
     and never silently fall back to CPU inside a GPU request.
     """
 
-    def __init__(self, cwd: str | Path) -> None:
+    def __init__(self, cwd: str | Path, max_queue_wait_secs: float = 0.0) -> None:
         self.cwd = Path(cwd).resolve()
+        # Gym change: time a job may wait for a GPU on top of its run-time ``timeout``.
+        self.max_queue_wait_secs = max_queue_wait_secs
         self.queue_dir = Path(os.environ["NOOA_SPLIT_QUEUE_DIR"]).resolve()
         self.runs_root = Path(os.environ["NOOA_RUNS_ROOT"]).resolve()
         self.task_root = Path(os.environ["NOOA_TASK_ROOT"]).resolve()
@@ -223,7 +227,7 @@ class RemoteGpuShell:
         ],
         *,
         stdin: Annotated[str | None, spec(description="Optional command stdin")] = None,
-        timeout: Annotated[float, spec(description="Queue plus execution deadline in seconds")] = 30.0,
+        timeout: Annotated[float, spec(description="Run-time limit in seconds (see the task's command time limits)")] = 30.0,
     ):
         """Queue a CUDA compute command and reject unmistakably CPU-only work."""
         rejection = gpu_route_rejection(command, self.task_root)
@@ -274,6 +278,7 @@ class RemoteGpuShell:
             stdin=stdin,
             timeout=timeout,
             environment=environment,
+            queue_wait=self.max_queue_wait_secs,
         )
         if ShellResult is None:
             return result

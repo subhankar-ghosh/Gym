@@ -214,7 +214,7 @@ await self.shell.write_file("logs/after.txt", str(r.text))
 
 @pytest.mark.asyncio
 async def test_command_cap_in_the_real_worker(tmp_path: Path) -> None:
-    """max_command_secs=3: a timeout=900 command is killed at 3 s with the cap note; the cell
+    """max_shell_secs=3: a timeout=900 command is killed at 3 s with the cap note; the cell
     deadline (3 + 30 s) stops a cell of many commands, kills the command it cut, and the model
     is told why. The prompt states the cap."""
     runs = tmp_path / "runs"
@@ -246,7 +246,7 @@ async def test_command_cap_in_the_real_worker(tmp_path: Path) -> None:
         preflight=False,
         max_iterations=6,
         time_limit_secs=600,
-        max_command_secs=3,
+        max_shell_secs=3,
     )
     runner = SandboxedNOOARunner(sandbox=sandbox, server_client=client, model_server_name="policy", max_policy_calls=10)
     seed = {"workspace": str(workspace), "runs_root": str(runs), "data_dir": str(data), "stage_root": str(data.parent)}

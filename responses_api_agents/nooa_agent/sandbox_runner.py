@@ -53,9 +53,27 @@ SANDBOX_DIR = Path(__file__).resolve().parent / "sandbox"
 PREFLIGHT_FAILED = 3  # worker.py exit code
 RELAY_PORT = 8000  # the model's address inside the sandbox (net_bridge.py)
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-# With max_command_secs, a cell may run this much past it: a single capped command then ends by
-# its own timeout (killed, with the cap note) before the cell deadline cancels it.
+# With command caps, a cell may run this much past its longest command: a capped command then
+# ends by its own timeout (killed, with the cap note) before the cell deadline cancels it.
 CELL_GRACE_SECS = 30
+# remote_gpu_shell.py: the client waits this long past the GPU request's deadline.
+GPU_CLIENT_GRACE_SECS = 20
+
+
+def cell_timeout(config: NOOASandboxConfig) -> float:
+    """The cell deadline: cell_timeout_secs, or with caps the longest capped command plus grace.
+
+    A cell waiting on a GPU job is never cut: the job may wait max_gpu_queue_secs and then run
+    max_gpu_secs. Several commands in one cell can still reach the deadline; then the running
+    shell command is killed (worker.py).
+    """
+    if config.max_shell_secs is None and config.max_gpu_secs is None:
+        return config.cell_timeout_secs
+    longest = max(
+        config.max_shell_secs or 0.0,
+        config.max_gpu_queue_secs + config.max_gpu_secs + GPU_CLIENT_GRACE_SECS if config.max_gpu_secs else 0.0,
+    )
+    return longest + CELL_GRACE_SECS
 
 
 class SandboxInfraError(ConnectionError):
@@ -102,10 +120,10 @@ class SandboxedNOOARunner:
                     preflight += ["--allow-visible", str(path)]
             preflight += ["--deny-path", *self._hidden(seed), "/proc/1/root", "/proc/1/environ"]
             worker += ["--preflight-args", json.dumps(preflight)]
-        cell_timeout = config.cell_timeout_secs
-        if config.max_command_secs is not None:
-            worker += ["--max-command-secs", str(config.max_command_secs)]
-            cell_timeout = min(cell_timeout, config.max_command_secs + CELL_GRACE_SECS)
+        if config.max_shell_secs is not None:
+            worker += ["--max-shell-secs", str(config.max_shell_secs)]
+        if config.max_gpu_secs is not None:
+            worker += ["--max-gpu-secs", str(config.max_gpu_secs), "--max-gpu-queue-secs", str(config.max_gpu_queue_secs)]
         worker += [
             "--relay-timeout",
             str(config.model_call_timeout_secs * (config.model_call_retries + 1) + 60),
@@ -121,7 +139,7 @@ class SandboxedNOOARunner:
             "--max-tokens",
             str(config.max_tokens),
             "--cell-timeout",
-            str(cell_timeout),
+            str(cell_timeout(config)),
             "--time-limit-secs",
             str(int(config.time_limit_secs)),
             "--validation-timeout-secs",

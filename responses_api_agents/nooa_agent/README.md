@@ -108,9 +108,9 @@ worker process (`sandbox/worker.py`, the NOOA image's interpreter), started by `
 - The policy model server needs `chat_template_kwargs: {truncate_history_thinking: false}`.
 
 Vendored from the mlebench-nemo00agents repo (keep in sync): `leak_preflight.py`, `landlock_exec.py`,
-`net_bridge.py` (scripts/nooa-rl); `remote_gpu_shell.py`, `queue_protocol.py`, `task_timing.py`
-(scripts/nooa-kaggle-split); `workspace_prompt.py`, `validation_prompt.py`, `split_prompt.py`,
-`instructions.txt`, `vendor/scripts/shared/*`. Ported with marked changes: `isolate_episode.sh`
+`net_bridge.py` (scripts/nooa-rl); `task_timing.py` (scripts/nooa-kaggle-split); `workspace_prompt.py`, `validation_prompt.py`, `split_prompt.py`,
+`instructions.txt`, `vendor/scripts/shared/*`. Ported with marked changes: `remote_gpu_shell.py`, `queue_protocol.py` (scripts/nooa-kaggle-split;
+`queue_wait`: a GPU job's run time counts from its start), `isolate_episode.sh`
 (isolate_task.sh), `validate_submission.sh`, `worker.py` (split_worker_adapter.py). Gym only:
 `relay_secret.py`.
 
