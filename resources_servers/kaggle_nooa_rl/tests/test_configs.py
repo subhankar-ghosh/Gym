@@ -22,7 +22,11 @@ def test_node_a_agent_is_the_node_b_agent_with_its_own_cpu_layout() -> None:
     pin_a = node_a["nooa"]["sandbox"].pop("cpu_pinning")
     assert node_a == node_b
     assert {**pin_a, "reserved_cpus": None} == {**pin_b, "reserved_cpus": None}
-    # 128-CPU nodes: 36 episodes on B, 28 on A (= max_inflight_prompts 64).
-    slots = [len(cpu_slots(set(range(128)), parse_cpu_list(p["reserved_cpus"]), 3)) for p in (pin_b, pin_a)]
-    assert slots == [36, 28]
+    # 128-CPU nodes, 2-CPU slots (= the thread caps): 54 episodes on B, 42 on A
+    # (= max_inflight_prompts 96).
+    assert pin_b["cpus_per_episode"] == 2 and node_b["nooa"]["sandbox"]["extra_env"]["OMP_NUM_THREADS"] == "2"
+    slots = [len(cpu_slots(set(range(128)), parse_cpu_list(p["reserved_cpus"]), 2)) for p in (pin_b, pin_a)]
+    assert slots == [54, 42]
+    # Commands stop at 600 s, cells at 630 s (window RL only).
+    assert node_b["nooa"]["sandbox"]["max_command_secs"] == 600
     NOOASandboxConfig(**{**node_a["nooa"]["sandbox"], "python": "/x", "cpu_pinning": pin_a})

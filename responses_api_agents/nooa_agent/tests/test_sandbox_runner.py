@@ -263,4 +263,20 @@ def test_isolated_command_and_environment(monkeypatch) -> None:
     for flag, value in [("--max-iterations", "220"), ("--max-tokens", "32768"), ("--time-limit-secs", "12600")]:
         assert tail[tail.index(flag) + 1] == value
     assert "--append-only-history" in tail
+    assert tail[tail.index("--cell-timeout") + 1] == "2400" and "--max-command-secs" not in command
+
+
+def test_max_command_secs_reaches_the_worker_and_lowers_the_cell_timeout() -> None:
+    def command(**limits: float) -> list[str]:
+        sandbox = NOOASandboxConfig(python="/opt/nooa/bin/python", preflight=False, **limits)
+        runner = SandboxedNOOARunner(sandbox=sandbox, server_client=None, model_server_name="m", max_policy_calls=1)
+        return runner.command({"workspace": "/runs/episodes/e1", "runs_root": "/runs"})
+
+    capped = command(max_command_secs=600)
+    own, tail = capped[: capped.index("--")], capped[capped.index("--") + 1 :]
+    assert own[own.index("--max-command-secs") + 1] == "600.0"  # a worker option, before "--"
+    assert tail[tail.index("--cell-timeout") + 1] == "630.0"  # 600 + CELL_GRACE_SECS
+    # A cell timeout already below the cap is kept.
+    low = command(max_command_secs=600, cell_timeout_secs=100)
+    assert low[low.index("--cell-timeout") + 1] == "100.0"
     assert all(os.path.exists(SANDBOX_DIR / name) for name in ("isolate_episode.sh", "net_bridge.py", "leak_preflight.py"))

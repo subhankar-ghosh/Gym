@@ -42,9 +42,9 @@ kaggle_nooa_rl_agent_a:
             VECLIB_MAXIMUM_THREADS: "2"
             LOKY_MAX_CPU_COUNT: "2"
           # Node A (trainer node): CPUs 0-35 stay with Megatron, Ray and the OS, 120-127 with
-          # the GPU-queue workers; 36-119 = 28 slots of 3.
+          # the GPU-queue workers; 36-119 = 42 slots of 2.
           cpu_pinning:
-            cpus_per_episode: 3
+            cpus_per_episode: 2
             reserved_cpus: "0-35,120-127"
             max_episodes_per_slot: 2
             lock_dir: /dev/shm/nooa-cpu-slots
@@ -54,6 +54,9 @@ kaggle_nooa_rl_agent_a:
           max_retries: 30
           max_tokens: 32768
           cell_timeout_secs: 2400
+          # Window RL only (not an eval cap): a shell/GPU command stops at 600 s and a cell at
+          # 630 s. Cells over 600 s were 5% of SFT cells but 69% of their code time.
+          max_command_secs: 600
           time_limit_secs: 12600
           validation_timeout_secs: 300
           context_window: 114688

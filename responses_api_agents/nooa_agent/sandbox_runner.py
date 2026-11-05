@@ -53,6 +53,9 @@ SANDBOX_DIR = Path(__file__).resolve().parent / "sandbox"
 PREFLIGHT_FAILED = 3  # worker.py exit code
 RELAY_PORT = 8000  # the model's address inside the sandbox (net_bridge.py)
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# With max_command_secs, a cell may run this much past it: a single capped command then ends by
+# its own timeout (killed, with the cap note) before the cell deadline cancels it.
+CELL_GRACE_SECS = 30
 
 
 class SandboxInfraError(ConnectionError):
@@ -99,6 +102,10 @@ class SandboxedNOOARunner:
                     preflight += ["--allow-visible", str(path)]
             preflight += ["--deny-path", *self._hidden(seed), "/proc/1/root", "/proc/1/environ"]
             worker += ["--preflight-args", json.dumps(preflight)]
+        cell_timeout = config.cell_timeout_secs
+        if config.max_command_secs is not None:
+            worker += ["--max-command-secs", str(config.max_command_secs)]
+            cell_timeout = min(cell_timeout, config.max_command_secs + CELL_GRACE_SECS)
         worker += [
             "--relay-timeout",
             str(config.model_call_timeout_secs * (config.model_call_retries + 1) + 60),
@@ -114,7 +121,7 @@ class SandboxedNOOARunner:
             "--max-tokens",
             str(config.max_tokens),
             "--cell-timeout",
-            str(config.cell_timeout_secs),
+            str(cell_timeout),
             "--time-limit-secs",
             str(int(config.time_limit_secs)),
             "--validation-timeout-secs",

@@ -193,3 +193,78 @@ async def test_real_worker_in_the_sandbox(tmp_path: Path) -> None:
     assert (logs / "nooa-agent-state.sqlite3").is_file() and (logs / "turns_completed").read_text() == "2"
     history = [json.loads(line) for line in (logs / "submission_history.jsonl").read_text().splitlines()]
     assert [record["turn"] for record in history] == [0, 1]  # placeholder, then the agent's file
+
+
+CAP_CELL_1 = """
+import json
+import time
+started = time.monotonic()
+r = await self.shell.run("sleep 60; echo done", timeout=900)
+await self.shell.write_file("logs/capped.json", json.dumps([r.returncode, time.monotonic() - started, str(r.text)]))
+for _ in range(30):
+    await self.shell.run("bash -c 'sleep 20; touch logs/orphan_finished'", timeout=900)
+"""
+CAP_CELL_2 = """
+for _ in range(25):
+    await self.shell.run("sleep 1")
+r = await self.shell.run("ls logs")
+await self.shell.write_file("logs/after.txt", str(r.text))
+"""
+
+
+@pytest.mark.asyncio
+async def test_command_cap_in_the_real_worker(tmp_path: Path) -> None:
+    """max_command_secs=3: a timeout=900 command is killed at 3 s with the cap note; the cell
+    deadline (3 + 30 s) stops a cell of many commands, kills the command it cut, and the model
+    is told why. The prompt states the cap."""
+    runs = tmp_path / "runs"
+    workspace = runs / "episodes" / "e1"
+    data = tmp_path / "stage" / "task-1"
+    for path in (workspace / "code", workspace / "submission", workspace / "logs", workspace / "task/tmp", data):
+        path.mkdir(parents=True)
+    (data / "sample_submission.csv").write_text("id,y\n1,0\n")
+    (data / "description.md").write_text("# task-1\nPredict y.")
+    (workspace / "data").symlink_to(data, target_is_directory=True)
+    replies = [
+        call(1, "execute_python", {"code": CAP_CELL_1}),
+        call(2, "execute_python", {"code": CAP_CELL_2}),
+        call(3, "return_result", {"result": {"solution_description": "cap", "evidence": "ran", "command_to_verify": "true"}}),
+    ]
+    requests: list[dict] = []
+
+    async def post(*, json: object, **_: object) -> FakeHTTPResponse:
+        requests.append(json.model_dump(mode="json", exclude_none=True))
+        return FakeHTTPResponse(replies[min(len(requests), len(replies)) - 1])
+
+    client = AsyncMock()
+    client.post = AsyncMock(side_effect=post)
+    sandbox = NOOASandboxConfig(
+        python=WORKER_PYTHON,
+        landlock_read_only=interpreter_paths(WORKER_PYTHON),
+        socket_dir=f"/tmp/nooa-relay-test-{os.getpid()}",
+        shell_init="true",
+        preflight=False,
+        max_iterations=6,
+        time_limit_secs=600,
+        max_command_secs=3,
+    )
+    runner = SandboxedNOOARunner(sandbox=sandbox, server_client=client, model_server_name="policy", max_policy_calls=10)
+    seed = {"workspace": str(workspace), "runs_root": str(runs), "data_dir": str(data), "stage_root": str(data.parent)}
+    await runner.run(
+        NOOARunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="Solve the task."),
+            model_url_path="/v1/responses",
+            seed=seed,
+        )
+    )
+    logs = workspace / "logs"
+    returncode, seconds, text = json.loads((logs / "capped.json").read_text())
+    assert returncode == 124 and seconds < 15, (returncode, seconds)
+    assert "Command killed after its 3s timeout" in text and "at most 3s" in text and "done" not in text
+    # The command running at the cell deadline was killed, not left to finish. (A command
+    # past its own timeout is killed too, by NOOA's session reset ~7 s later.)
+    after = (logs / "after.txt").read_text()
+    assert "capped.json" in after and "orphan_finished" not in after
+    assert len(requests) == 3
+    assert "The cell was stopped at its deadline" in json.dumps(requests[1]["input"])
+    assert "COMMAND TIME LIMIT" in json.dumps(requests[0]["input"])

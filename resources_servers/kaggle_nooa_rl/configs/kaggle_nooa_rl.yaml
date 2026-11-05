@@ -59,10 +59,10 @@ kaggle_nooa_rl_agent:
             LOKY_MAX_CPU_COUNT: "2"
           # Dedicated CPUs per episode (taskset), as in the data-generation pipeline. Node B:
           # 128 CPUs - 20 reserved (4 TP2 vLLM servers, Gym head/policy_model, kaggle_nooa_rl,
-          # nooa_agent, Ray) = 36 slots of 3. Extra episodes share a slot (2 per slot), then run
-          # unpinned.
+          # nooa_agent, Ray) = 54 slots of 2 (= the thread caps; a capped cell used ~1.6 CPUs
+          # of a 3-CPU slot). Extra episodes share a slot (2 per slot), then run unpinned.
           cpu_pinning:
-            cpus_per_episode: 3
+            cpus_per_episode: 2
             reserved_cpus: "0-19"
             max_episodes_per_slot: 2
             lock_dir: /dev/shm/nooa-cpu-slots
@@ -72,6 +72,9 @@ kaggle_nooa_rl_agent:
           max_retries: 30
           max_tokens: 32768
           cell_timeout_secs: 2400
+          # Window RL only (not an eval cap): a shell/GPU command stops at 600 s and a cell at
+          # 630 s. Cells over 600 s were 5% of SFT cells but 69% of their code time.
+          max_command_secs: 600
           time_limit_secs: 12600
           validation_timeout_secs: 300
           context_window: 114688

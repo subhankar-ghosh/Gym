@@ -69,6 +69,10 @@ class NOOASandboxConfig(BaseModel):
     max_retries: int = Field(default=30, ge=0)
     max_tokens: int = Field(default=32768, gt=0)
     cell_timeout_secs: float = Field(default=2400, gt=0)
+    # Most seconds one self.shell.run / self.gpu.run command may run (a larger timeout= is
+    # lowered to it); also caps the cell timeout at this plus CELL_GRACE_SECS. The model is told
+    # when the cap kills its work. None: no cap.
+    max_command_secs: float | None = Field(default=None, gt=0)
     time_limit_secs: float = Field(default=12600, gt=0)
     validation_timeout_secs: float = Field(default=300, gt=0)
     context_window: int = Field(default=131072, gt=0)  # = the policy server's max context (vLLM max_model_len)

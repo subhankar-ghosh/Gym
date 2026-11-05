@@ -46,6 +46,7 @@ import nooa.unifiedllm as unifiedllm_pkg  # noqa: E402
 import nooa_bench.mlebench_adapter as adapter  # noqa: E402
 from nooa import Context  # noqa: E402
 from nooa.agentdoc import doc  # noqa: E402
+from nooa.errors.formatting import format_error_for_llm  # noqa: E402
 from nooa.tools.shell_tools import ShellResult, ShellTools  # noqa: E402
 from nooa.unifiedllm import LLMResponse, ToolCall, UnifiedLLM  # noqa: E402
 from nooa_bench.bench_agent import BenchAgent as PackagedBenchAgent  # noqa: E402
@@ -61,6 +62,23 @@ _shutdown_signal: int | None = None
 PREFLIGHT_FAILED = 3
 VALIDATION_SCRIPT = HERE / "validate_submission.sh"
 GPU_ENABLED = bool(os.environ.get("NOOA_SPLIT_QUEUE_DIR"))
+# --max-command-secs (Gym change): the most any self.shell.run / self.gpu.run command may run;
+# a larger timeout= is lowered to it. None: no cap. The Gym runner also lowers the cell timeout.
+MAX_COMMAND_SECS: float | None = None
+
+
+def capped_timeout(timeout: float) -> float:
+    return timeout if MAX_COMMAND_SECS is None else min(timeout, MAX_COMMAND_SECS)
+
+
+def command_limit_note(what: str) -> str:
+    """Told to the model when the cap stopped its work."""
+    gpu = ", or run CUDA training (PyTorch) with self.gpu.run" if GPU_ENABLED else ""
+    return (
+        f"\n[{what} Each command may run at most {MAX_COMMAND_SECS:.0f}s (a larger timeout= is "
+        "lowered to that), so this work did not finish. Make the next run lighter: fewer folds, "
+        f"rows, features or boosting rounds, early stopping, results saved to files{gpu}.]"
+    )
 
 
 # ---- relay LLM -------------------------------------------------------------------------
@@ -244,16 +262,48 @@ class VisibleFailureShellTools(ShellTools):
     """Expose command stderr even when CodeAct prints only ``result.stdout``."""
 
     async def run(self, command: str, *, stdin: str | None = None, timeout: float = 30.0) -> ShellResult:
-        result = await super().run(command, stdin=stdin, timeout=timeout)
-        if result.returncode == 0 or not result.stderr:
+        limit = capped_timeout(timeout)
+        started = time.monotonic()
+        try:
+            result = await super().run(command, stdin=stdin, timeout=limit)
+        except asyncio.CancelledError:
+            # The cell's deadline cancelled this call, but the command itself keeps running
+            # and holds the episode's CPUs. Kill the shell's process group; the next call
+            # starts a fresh shell.
+            try:
+                await self.session.close()
+            except Exception:
+                logger.exception("could not stop the shell after a cancelled command")
+            raise
+        stdout = result.stdout
+        if result.returncode != 0 and result.stderr:
+            stdout += f"\n[Shell command exited {result.returncode}; stderr follows]\n{result.stderr}"
+        if MAX_COMMAND_SECS is not None and result.returncode == 124 and time.monotonic() - started >= limit:
+            stdout += command_limit_note(f"Command killed after its {limit:.0f}s timeout.")
+        if stdout == result.stdout:
             return result
-        diagnostic = f"\n[Shell command exited {result.returncode}; stderr follows]\n{result.stderr}"
         return ShellResult(
-            stdout=result.stdout + diagnostic,
+            stdout=stdout,
             stderr=result.stderr,
             returncode=result.returncode,
             matches=result.matches,
         )
+
+
+class CellLimitErrorFormatter:
+    """NOOA's cell error text, plus the command cap note when the cell deadline killed the cell."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def format(self, error: Exception, code: str | None = None, *, line_offset: int = 0) -> str:
+        if self._inner is None:
+            text = format_error_for_llm(error, code, line_offset=line_offset)
+        else:
+            text = self._inner.format(error, code, line_offset=line_offset)
+        if isinstance(error, TimeoutError):
+            text += command_limit_note("The cell was stopped at its deadline.")
+        return text
 
 
 def required_path(name: str) -> Path:
@@ -290,6 +340,12 @@ def build_sandbox_task(*args: object, **kwargs: object) -> str:
         from split_prompt import rewrite_split_execution_instructions
 
         task = rewrite_split_execution_instructions(task)
+    if MAX_COMMAND_SECS is not None:
+        task += (
+            "\nCOMMAND TIME LIMIT\n==================\n"
+            f"- Each self.shell.run / self.gpu.run command stops after at most {MAX_COMMAND_SECS:.0f}s "
+            "(a larger timeout= is lowered to that). Size every run to finish inside it.\n"
+        )
     return task
 
 
@@ -351,6 +407,8 @@ class SandboxBenchAgent(PackagedBenchAgent):
             prefix=True,
         )
         self.context_manager["mle_execution_contract"] = contract
+        if MAX_COMMAND_SECS is not None:
+            self._codeact_strategy.error_formatter = CellLimitErrorFormatter(self._codeact_strategy.error_formatter)
         self._configured_total_iterations = configured_iterations
         self._configured_active_time_limit = configured_time_limit
         self._durable_turns_completed = 0
@@ -522,6 +580,15 @@ class SandboxBenchAgent(PackagedBenchAgent):
             from remote_gpu_shell import RemoteGpuShell
 
             self.gpu = RemoteGpuShell(cwd)
+            if MAX_COMMAND_SECS is not None:
+                gpu_run = self.gpu.run
+
+                async def capped_gpu_run(command: str, *, stdin: str | None = None, timeout: float = 30.0):
+                    # Lowered here, not left to the cell deadline: the GPU worker kills the job
+                    # at its own deadline, and a cancelled client would leave it running.
+                    return await gpu_run(command, stdin=stdin, timeout=capped_timeout(timeout))
+
+                self.gpu.run = capped_gpu_run
             tools.append(RemoteGpuShell)
         self.context_manager["python_tools"] = Context(doc(*tools), prefix=True)
 
@@ -592,6 +659,7 @@ async def run_with_shutdown(args: object) -> dict[str, object]:
 
 
 def main() -> None:
+    global MAX_COMMAND_SECS
     # Worker-only options come before "--"; the rest are nooa_bench.mlebench_adapter options.
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
@@ -599,6 +667,8 @@ def main() -> None:
     preflight_args = json.loads(own[own.index("--preflight-args") + 1]) if "--preflight-args" in own else None
     relay_timeout = float(own[own.index("--relay-timeout") + 1]) if "--relay-timeout" in own else 7200.0
     context_window = int(own[own.index("--context-window") + 1]) if "--context-window" in own else None
+    if "--max-command-secs" in own:
+        MAX_COMMAND_SECS = float(own[own.index("--max-command-secs") + 1])
     # NOOA's cells and shell start here, so relative paths (code/solution.py) land in the workspace.
     os.chdir(working_dir)
     # Before any agent code exists: take the token off stdin, then protect this process.
