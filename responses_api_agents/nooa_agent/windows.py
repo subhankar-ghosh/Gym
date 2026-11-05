@@ -79,6 +79,7 @@ class WindowCutter:
         self.first_turn = 0
         self.cheat_attempt = False
         self.tainted = False  # a cheat attempt happened earlier in the episode
+        self.infra = False  # an infrastructure fault (lost shell sandbox) hit the open window
 
     def flag_cheat_attempt(self) -> None:
         """Mark the open window: it gets CHEAT_PENALTY, even if the attempt was blocked.
@@ -87,14 +88,18 @@ class WindowCutter:
         """
         self.cheat_attempt = True
 
+    def flag_infra(self) -> None:
+        """Mask the open window: infrastructure (e.g. a lost shell sandbox) cut into its work."""
+        self.infra = True
+
     def _close(self, last_turn: int, value: float | None, reward: float | None) -> Window:
         if self.cheat_attempt:
             reward = CHEAT_PENALTY
-        elif self.tainted:
+        elif self.tainted or self.infra:
             reward = None
         window = Window(self.first_turn, last_turn, value, reward, self.cheat_attempt)
         self.tainted = self.tainted or self.cheat_attempt
-        self.value, self.first_turn, self.cheat_attempt = value, last_turn + 1, False
+        self.value, self.first_turn, self.cheat_attempt, self.infra = value, last_turn + 1, False, False
         return window
 
     def after_turn(self, turn: int, file_hash: str | None, grade: Callable[[], Grade]) -> Window | None:

@@ -27,6 +27,11 @@ The episode ends when the worker exits, when the relay reports an episode-ending
 (policy budget, context full, model-call timeout), or when the Gym episode timeout cancels
 it. The worker's process group is always stopped before ``run`` returns, so the final file
 is graded only after the agent can no longer change it.
+
+With ``opensandbox`` set, the worker's ``self.shell`` runs in its own OpenSandbox sandbox through
+the node's broker (``sandbox/osb/broker.py``): the worker gets the broker's agent socket, and
+this runner reads the broker's events for the episode (``osb_monitor.py``) and asks it for a
+final push before the file is graded.
 """
 
 from __future__ import annotations
@@ -46,6 +51,7 @@ from responses_api_agents.nooa_agent.cpu_slots import CpuSlot, acquire_cpu_slot
 from responses_api_agents.nooa_agent.gym_llm import GymResponsesLLM, RolloutLLMState
 from responses_api_agents.nooa_agent.llm_relay import LLMRelay, termination_reason
 from responses_api_agents.nooa_agent.observability import GymTraceHooks
+from responses_api_agents.nooa_agent.osb_monitor import OsbMonitor
 from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
 
 
@@ -196,6 +202,8 @@ class SandboxedNOOARunner:
                     env["NOOA_LANDLOCK_RO"] = ":".join(config.landlock_read_only)
         else:
             env["NOOA_RELAY_ADDRESS"] = f"unix:{socket_path}"
+        if config.opensandbox is not None:
+            env["NOOA_OSB_SOCKET"] = config.opensandbox.socket  # bound into the jail by isolate_episode.sh
         optional = {
             "HF_HOME": config.hf_home,
             "NOOA_SPLIT_QUEUE_DIR": config.gpu_queue_dir,
@@ -229,6 +237,8 @@ class SandboxedNOOARunner:
             call_retries=config.model_call_retries,
             max_context_tokens=config.context_window,
         )
+        osb = config.opensandbox
+        monitor = None if osb is None else OsbMonitor(osb.control_socket, str(workspace), request.windows)
         Path(config.socket_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
         token = secrets.token_urlsafe(32)
         relay = LLMRelay(
@@ -238,15 +248,21 @@ class SandboxedNOOARunner:
             token=token,
             windows=request.windows,
             state_path=request.resume_state_path,
+            before_call=None if monitor is None else monitor.poll,
         )
 
         process: asyncio.subprocess.Process | None = None
         failure: BaseException | None = None
         cpu_slot: CpuSlot | None = None
+        poller: asyncio.Task | None = None
+        # An OpenSandbox episode runs its shell remotely: its own (smaller) local CPU slot.
+        pinning = config.cpu_pinning if osb is None else osb.cpu_pinning
         await relay.start()
         try:
-            if config.cpu_pinning is not None:
-                cpu_slot = acquire_cpu_slot(config.cpu_pinning)
+            if monitor is not None:
+                poller = asyncio.create_task(monitor.watch(osb.poll_secs))
+            if pinning is not None:
+                cpu_slot = acquire_cpu_slot(pinning)
             with (workspace / "logs" / "worker.log").open("ab") as log:
                 process = await asyncio.create_subprocess_exec(
                     *self.command(request.seed),
@@ -266,11 +282,14 @@ class SandboxedNOOARunner:
             process.stdin.close()
             exited = asyncio.ensure_future(process.wait())
             ended = asyncio.ensure_future(relay.terminal.wait())
+            waiters = {exited, ended}
+            if monitor is not None:
+                waiters.add(asyncio.ensure_future(monitor.stop.wait()))  # tripwire or fatal fault
             try:
-                await asyncio.wait({exited, ended}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             finally:
-                exited.cancel()
-                ended.cancel()
+                for waiter in waiters:
+                    waiter.cancel()
         except BaseException as error:  # noqa: BLE001 -- re-raised below with the partial episode
             failure = error
         finally:
@@ -281,6 +300,12 @@ class SandboxedNOOARunner:
                 if cpu_slot is not None:
                     # After the stop: the sandbox (PID namespace, --kill-child) is gone.
                     cpu_slot.release()
+                if poller is not None:
+                    poller.cancel()
+                if monitor is not None:
+                    # Before grading: the sandbox's last files reach the node (if the worker
+                    # did not close its sandbox itself), then the last events.
+                    await monitor.finalize(osb.finalize_timeout_secs)
             await relay.stop()
 
         reason, error_text, return_value = None, None, None
@@ -304,6 +329,16 @@ class SandboxedNOOARunner:
                 # Not masked: the agent's own code can end its process.
                 reason = "worker_exited"
                 error_text = f"NOOA worker exited {process.returncode} without a result after {calls} model calls"
+
+        if monitor is not None:
+            if monitor.tripwire is not None:
+                # A cheat (the open window got the cheat penalty), never masked as infrastructure.
+                reason = "s3_tripwire"
+                error_text = f"agent read the shared S3 mount: {monitor.tripwire}"
+                if not isinstance(failure, asyncio.CancelledError):
+                    failure = None
+            elif monitor.fatal is not None and not isinstance(failure, asyncio.CancelledError):
+                failure = SandboxInfraError(f"OpenSandbox shell sandbox failed ({monitor.fatal}; see {workspace}/logs)")
 
         episode, trajectory = trace.project(
             create_params=request.responses_create_params,

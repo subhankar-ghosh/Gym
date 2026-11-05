@@ -14,7 +14,9 @@ sync. Differences:
 - the relay token comes on stdin and goes on every call; with ``--harden`` the worker drops
   all capabilities and becomes non-dumpable first (``relay_secret.py``);
 - ``self.gpu`` (GPU worker queue) is installed only when ``NOOA_SPLIT_QUEUE_DIR`` is set;
-- task text, validator and instructions are found next to this file.
+- task text, validator and instructions are found next to this file;
+- with ``NOOA_OSB_SOCKET`` set, ``self.shell`` runs in this episode's own OpenSandbox sandbox
+  through the node's broker (``osb/``); Python cells, the relay and ``self.gpu`` stay here.
 
 Paths come from the environment: DATA_DIR, SUBMISSION_DIR, CODE_DIR, LOGS_DIR,
 NOOA_WORKING_DIR (and NOOA_TASK_ROOT, NOOA_RUNS_ROOT for the GPU queue).
@@ -62,6 +64,9 @@ _shutdown_signal: int | None = None
 PREFLIGHT_FAILED = 3
 VALIDATION_SCRIPT = HERE / "validate_submission.sh"
 GPU_ENABLED = bool(os.environ.get("NOOA_SPLIT_QUEUE_DIR"))
+OSB_SOCKET = os.environ.get("NOOA_OSB_SOCKET")  # self.shell in OpenSandbox (broker socket)
+if OSB_SOCKET:
+    sys.path.insert(0, str(HERE / "osb"))
 # Command caps (Gym change; None: no cap). A larger model-chosen timeout= is lowered to them.
 # --max-shell-secs: one self.shell.run command. --max-gpu-secs: one self.gpu.run command's run
 # time, counted from its start on the GPU; --max-gpu-queue-secs: how long it may wait for one.
@@ -291,10 +296,9 @@ class VisibleFailureShellTools(ShellTools):
             result = await super().run(command, stdin=stdin, timeout=limit)
         except asyncio.CancelledError:
             # The cell's deadline cancelled this call, but the command itself keeps running
-            # and holds the episode's CPUs. Kill the shell's process group; the next call
-            # starts a fresh shell.
+            # and holds the episode's CPUs. Kill it; the next call starts a fresh shell.
             try:
-                await self.session.close()
+                await self._stop_cancelled_command()
             except Exception:
                 logger.exception("could not stop the shell after a cancelled command")
             raise
@@ -311,6 +315,9 @@ class VisibleFailureShellTools(ShellTools):
             returncode=result.returncode,
             matches=result.matches,
         )
+
+    async def _stop_cancelled_command(self) -> None:
+        await self.session.close()  # kills the shell's process group
 
 
 class CellLimitErrorFormatter:
@@ -389,6 +396,11 @@ original_detect_compute_environment = adapter.detect_compute_environment
 
 def detect_sandbox_compute() -> adapter.ComputeEnvironment:
     detected = original_detect_compute_environment()
+    if OSB_BOX is not None:  # the shell's machine is the OpenSandbox sandbox
+        settings = OSB_BOX.settings
+        return adapter.ComputeEnvironment(
+            cpu_count=settings.cpu, cpu_model="", memory_gib=float(settings.memory_gib), gpu_devices=()
+        )
     return adapter.ComputeEnvironment(
         cpu_count=len(os.sched_getaffinity(0)),
         cpu_model=detected.cpu_model,
@@ -607,15 +619,27 @@ class SandboxBenchAgent(PackagedBenchAgent):
         return result
 
     def _install_python_tools(self, cwd: str) -> None:
-        self.shell = VisibleFailureShellTools(cwd=cwd, init_command=self._shell_init_command)
-        self.repo = RepoTools(root=cwd, session=self.shell.session)
+        if OSB_BOX is not None:
+            self.shell = make_osb_shell(cwd, self._shell_init_command)
+            self.repo = RepoTools(root=cwd, session=self.shell.session)
+            sync_repo_reads(self.repo, self.shell)
+        else:
+            self.shell = VisibleFailureShellTools(cwd=cwd, init_command=self._shell_init_command)
+            self.repo = RepoTools(root=cwd, session=self.shell.session)
         tools = [RepoTools, ShellTools]
         if GPU_ENABLED:
             from remote_gpu_shell import RemoteGpuShell
 
             # The job's run time counts from its start on the GPU: it may first wait up to
             # MAX_GPU_QUEUE_SECS (see queue_protocol.new_request).
-            self.gpu = RemoteGpuShell(cwd, max_queue_wait_secs=MAX_GPU_QUEUE_SECS if MAX_GPU_SECS else 0.0)
+            queue_wait = MAX_GPU_QUEUE_SECS if MAX_GPU_SECS else 0.0
+            if OSB_BOX is not None:
+                from sandbox_shell import SyncedGpuShell
+
+                # Task files are copied sandbox -> node before the job and back after it.
+                self.gpu = SyncedGpuShell(cwd, self.shell, max_queue_wait_secs=queue_wait)
+            else:
+                self.gpu = RemoteGpuShell(cwd, max_queue_wait_secs=queue_wait)
             if MAX_GPU_SECS is not None:
                 gpu_run = self.gpu.run
 
@@ -635,6 +659,47 @@ class SandboxBenchAgent(PackagedBenchAgent):
                 self.gpu.run = capped_gpu_run
             tools.append(RemoteGpuShell)
         self.context_manager["python_tools"] = Context(doc(*tools), prefix=True)
+        if OSB_BOX is not None:
+            settings = OSB_BOX.settings
+            self.context_manager["osb_contract"] = Context(
+                f"`self.shell` runs in this task's own isolated CPU sandbox ({settings.cpu} CPUs, "
+                f"{settings.memory_gib} GiB RAM, no network). Read and write task files only through "
+                "`self.shell`; Python cells run in the harness, not in the task workspace."
+                + (" Task files are copied to the GPU side before each `self.gpu.run(...)` and back "
+                   "after it." if GPU_ENABLED else ""),
+                prefix=True,
+            )
+
+
+# ---- OpenSandbox shell (NOOA_OSB_SOCKET) -----------------------------------------------
+
+OSB_BOX: Any = None  # osb_client.BrokerSandbox, opened in run_with_shutdown before the agent
+
+
+def make_osb_shell(cwd: str, init_command: str | None) -> ShellTools:
+    from osb_client import BrokerSync
+    from sandbox_shell import SandboxShellTools
+
+    class OsbShellTools(VisibleFailureShellTools, SandboxShellTools):
+        __doc__ = ShellTools.__doc__
+
+        async def _stop_cancelled_command(self) -> None:
+            await self._sandbox.kill_commands()  # the command runs in the sandbox, not here
+            await self.session.close()
+
+    return OsbShellTools(cwd=cwd, init_command=init_command, sandbox=OSB_BOX, sync=BrokerSync(OSB_BOX))
+
+
+def sync_repo_reads(repo: RepoTools, shell: Any) -> None:
+    """RepoTools reads node files: copy the sandbox's edits to the node first."""
+    for name in ("symbols", "refs"):
+        method = getattr(repo, name)
+
+        async def synced(*args, _method=method, **kwargs):
+            await shell.sync_to_host()
+            return await _method(*args, **kwargs)
+
+        setattr(repo, name, synced)
 
 
 adapter.BenchAgent = SandboxBenchAgent
@@ -664,6 +729,14 @@ def request_shutdown(signum: int, _frame: object) -> None:
 
 
 async def run_with_shutdown(args: object) -> dict[str, object]:
+    global OSB_BOX
+    if OSB_SOCKET:
+        from osb_client import BrokerSandbox
+
+        # Before the first model call: a sandbox that cannot be created, hydrated or proven
+        # S3-free ends the episode as infrastructure (the broker records why).
+        OSB_BOX = BrokerSandbox(OSB_SOCKET, str(working_dir), str(data_dir))
+        await OSB_BOX.ensure()
     timing = get_task_timing()
     active_limit = float(getattr(args, "time_limit_secs", 36_000))
     task = asyncio.create_task(adapter.run_mlebench_task(args))

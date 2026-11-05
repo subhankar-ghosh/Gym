@@ -47,6 +47,7 @@ import hmac
 import json
 import logging
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -160,8 +161,12 @@ class LLMRelay:
         token: str,
         windows: WindowRecorder | None = None,
         state_path: str | None = None,
+        before_call: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._llm = llm
+        # Runs before each authorized call (OpenSandbox: read broker events, so a tripwire or
+        # lost sandbox marks the open window before the call can close it).
+        self._before_call = before_call
         self._state = state
         self.socket_path = socket_path
         self._token = token.encode()
@@ -351,6 +356,8 @@ class LLMRelay:
             return web.json_response({"detail": "forbidden"}, status=403)
         if self.terminal_error is not None:
             return web.json_response({"detail": "episode ended"}, status=409)
+        if self._before_call is not None:
+            await self._before_call()
         try:
             body = json.loads(await request.read())
             reply = await self.call(body)

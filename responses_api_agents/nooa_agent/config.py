@@ -35,6 +35,21 @@ NOOAInvocationAdapter = Callable[
 ]
 
 
+class NOOAOpenSandboxConfig(BaseModel):
+    """``self.shell`` in a per-episode OpenSandbox sandbox, through the node's broker
+    (``sandbox/osb/broker.py``). The sandbox size is the broker's (NOOA_SANDBOX_CPU/MEMORY_GIB)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    socket: str = "/tmp/nooa-osb/agent.sock"  # bound into each episode's jail (must be under /tmp)
+    control_socket: str = "/tmp/nooa-osb/control.sock"  # this server only; never in a jail
+    poll_secs: float = Field(default=2.0, gt=0)  # broker events (tripwire, lost, fatal)
+    finalize_timeout_secs: float = Field(default=300, gt=0)  # final push after the worker stops
+    # Local CPUs for the worker (harness and Python cells) of an OpenSandbox episode; its shell
+    # commands run remotely, so it needs far less than a local-shell episode. None: unpinned.
+    cpu_pinning: CpuPinningConfig | None = None
+
+
 class NOOASandboxConfig(BaseModel):
     """Sandboxed NOOA MLE episodes (``execution_mode: sandboxed``); see README.
 
@@ -62,6 +77,8 @@ class NOOASandboxConfig(BaseModel):
     extra_env: dict[str, str] = Field(default_factory=dict)
     # Dedicated CPUs per episode (taskset in isolate_episode.sh); None runs unpinned.
     cpu_pinning: CpuPinningConfig | None = None
+    # Set: self.shell runs in OpenSandbox (its own cpu_pinning replaces the one above).
+    opensandbox: NOOAOpenSandboxConfig | None = None
     stop_grace_secs: float = Field(default=15, gt=0)
     # NOOA settings, RL mode (pilot values).
     append_only_history: bool = True
