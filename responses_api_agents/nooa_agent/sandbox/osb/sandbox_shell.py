@@ -21,9 +21,9 @@ import asyncio
 import base64
 import errno
 import io
+import json
 import locale
 import logging
-import json
 import os
 import secrets
 import shlex
@@ -41,10 +41,10 @@ from nooa.tools.shell_tools import (
     ShellResult,
     ShellTools,
 )
-
 from remote_gpu_shell import RemoteGpuShell
 from sandbox_lifecycle import SandboxFatal, SandboxLost, TaskSandbox, file_missing
 from sandbox_sync import SandboxSync
+
 
 logger = logging.getLogger("nooa_bench.sandbox")
 
@@ -130,9 +130,7 @@ class SandboxBashSession:
         self._stale_tags = []
         directory = shlex.quote(self._state_dir)
         cwd = shlex.quote(str(self._cwd))
-        result = await self._sandbox.exec(
-            f"mkdir -p {directory} {cwd} && printf '%s\\n' {cwd} > {directory}/cwd", 60
-        )
+        result = await self._sandbox.exec(f"mkdir -p {directory} {cwd} && printf '%s\\n' {cwd} > {directory}/cwd", 60)
         if result.exit_code != 0:
             raise RuntimeError(f"sandbox shell state setup failed: {result.stderr[-500:]}")
         self._started = True
@@ -163,9 +161,7 @@ class SandboxBashSession:
         tag = secrets.token_hex(6)
         inline = len(command) <= INLINE_COMMAND_LIMIT
         if not inline:
-            await self._sandbox.write_bytes(
-                f"{self._state_dir}/c.{tag}", command.encode("utf-8", "surrogateescape")
-            )
+            await self._sandbox.write_bytes(f"{self._state_dir}/c.{tag}", command.encode("utf-8", "surrogateescape"))
         result = await self._sandbox.exec(self._script(tag, command if inline else None), timeout)
         self._stale_tags = []
         stdout = result.stdout
@@ -184,9 +180,7 @@ class SandboxBashSession:
         stdout, stderr, code, _timed = await self.run_with_timeout_flag(command, timeout)
         return stdout, stderr, code
 
-    async def run_with_timeout_flag(
-        self, command: str, timeout: float = 30.0
-    ) -> tuple[str, str, int, bool]:
+    async def run_with_timeout_flag(self, command: str, timeout: float = 30.0) -> tuple[str, str, int, bool]:
         if command.strip() == "pwd" and self._started:
             # ShellTools.run() calls this after every command; cwd is already known.
             return str(self._cwd), "", 0, False
@@ -211,9 +205,7 @@ class SandboxBashSession:
         except SandboxFatal as exc:
             return "", f"[sandbox] shell sandbox unavailable: {exc}", -1, False
 
-    async def run_stream(
-        self, command: str, timeout: float = 30.0
-    ) -> AsyncIterator[tuple[str, str]]:
+    async def run_stream(self, command: str, timeout: float = 30.0) -> AsyncIterator[tuple[str, str]]:
         stdout, stderr, code, timed_out = await self.run_with_timeout_flag(command, timeout)
         if stdout:
             yield ("stdout", stdout)
@@ -256,9 +248,7 @@ class SandboxShellTools(ShellTools):
         self._sync = sync
         self._final_sync_secs = final_sync_secs
         self._checkpoint_sync_secs = checkpoint_sync_secs
-        self._session = SandboxBashSession(
-            cwd=str(self.cwd), init_command=init_command, sandbox=sandbox
-        )
+        self._session = SandboxBashSession(cwd=str(self.cwd), init_command=init_command, sandbox=sandbox)
 
     @property
     @hidden
@@ -282,9 +272,7 @@ class SandboxShellTools(ShellTools):
             raise OSError(f"sandbox unavailable while reading {resolved}: {exc}") from None
         except Exception as exc:
             if file_missing(exc):
-                raise FileNotFoundError(
-                    errno.ENOENT, "No such file or directory", str(resolved)
-                ) from None
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(resolved)) from None
             raise OSError(f"cannot read {resolved} in sandbox: {exc}") from None
         return _decode(data)
 
@@ -319,18 +307,12 @@ class SandboxShellTools(ShellTools):
 
     async def replace(
         self,
-        target: Annotated[
-            Any, spec(description="A Match (from read() or run().matches) or a file path string")
-        ],
+        target: Annotated[Any, spec(description="A Match (from read() or run().matches) or a file path string")],
         old_or_new: Annotated[
             str,
-            spec(
-                description="For Match: replacement text. For path: text to find (must be unique)"
-            ),
+            spec(description="For Match: replacement text. For path: text to find (must be unique)"),
         ] = "",
-        new: Annotated[
-            str | None, spec(description="For path: replacement text. Leave None for Match.")
-        ] = None,
+        new: Annotated[str | None, spec(description="For path: replacement text. Leave None for Match.")] = None,
     ) -> FileWrite:
         if isinstance(target, Match):
             new_text = old_or_new
@@ -353,8 +335,7 @@ class SandboxShellTools(ShellTools):
         elif isinstance(target, str):
             if new is None:
                 raise ValueError(
-                    "replace(path, old, new) requires 3 arguments. "
-                    "Did you mean replace(match, new_text)?"
+                    "replace(path, old, new) requires 3 arguments. Did you mean replace(match, new_text)?"
                 )
             old_text = old_or_new
             resolved = self._resolve_path(target)
@@ -362,8 +343,7 @@ class SandboxShellTools(ShellTools):
             count = content.count(old_text)
             if count == 0:
                 raise ValueError(
-                    f"old text not found in {target}. "
-                    "It must match exactly once — check whitespace and indentation."
+                    f"old text not found in {target}. It must match exactly once — check whitespace and indentation."
                 )
             if count > 1:
                 raise ValueError(
@@ -418,9 +398,7 @@ class SandboxShellTools(ShellTools):
         rg_cmd = "PATH=/opt/harbor/cpython312/bin:/opt/harbor/bin:$PATH " + rg_cmd
         session = await self._get_session()
         try:
-            rg_out, _rg_err, rg_code, _timed = await session.run_with_timeout_flag(
-                rg_cmd, timeout=30.0
-            )
+            rg_out, _rg_err, rg_code, _timed = await session.run_with_timeout_flag(rg_cmd, timeout=30.0)
         except Exception:
             return None
         if rg_code not in (0, 1):
@@ -528,8 +506,7 @@ class SyncedGpuShell(RemoteGpuShell):
             return ShellResult(
                 stdout="",
                 stderr=(
-                    f"[sandbox] copying task files to shared storage failed: {exc}. "
-                    "The GPU request was not queued."
+                    f"[sandbox] copying task files to shared storage failed: {exc}. The GPU request was not queued."
                 ),
                 returncode=125,
                 matches=None,
@@ -541,8 +518,7 @@ class SyncedGpuShell(RemoteGpuShell):
             return ShellResult(
                 stdout=result.stdout,
                 stderr=(
-                    result.stderr
-                    + f"\n[sandbox] copying GPU outputs back into the shell sandbox failed: {exc}"
+                    result.stderr + f"\n[sandbox] copying GPU outputs back into the shell sandbox failed: {exc}"
                 ).strip(),
                 returncode=result.returncode,
                 matches=None,
@@ -551,7 +527,6 @@ class SyncedGpuShell(RemoteGpuShell):
         return result
 
     run.__doc__ = RemoteGpuShell.run.__doc__
-
 
 
 __all__ = ["SandboxBashSession", "SandboxShellTools", "SyncedGpuShell"]

@@ -61,7 +61,11 @@ class FakeAgentBroker:
         assert body["token"] == "t"
         if op == "exec":
             process = await asyncio.create_subprocess_exec(
-                "bash", "-c", body["script"], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                "bash",
+                "-c",
+                body["script"],
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
             )
             self.running.add(process)
@@ -99,8 +103,14 @@ async def test_shell_runs_through_the_broker_and_cancel_kills_remotely(tmp_path)
     env.pop("NOOA_SPLIT_QUEUE_DIR", None)
     try:
         process = await asyncio.create_subprocess_exec(
-            WORKER_PYTHON, "-c", CLIENT, str(SANDBOX_DIR / "worker.py"), env=env, cwd=workspace,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            WORKER_PYTHON,
+            "-c",
+            CLIENT,
+            str(SANDBOX_DIR / "worker.py"),
+            env=env,
+            cwd=workspace,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
         out, err = await asyncio.wait_for(process.communicate(), 120)
     finally:

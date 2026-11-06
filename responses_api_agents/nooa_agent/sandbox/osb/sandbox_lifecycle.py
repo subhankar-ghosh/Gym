@@ -27,6 +27,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+
 logger = logging.getLogger("nooa_bench.sandbox")
 
 SDK_PATH = os.environ.get("NOOA_SANDBOX_SDK_PATH")
@@ -113,9 +114,7 @@ class SandboxSettings:
             ttl_secs=_env_int("NOOA_SANDBOX_TTL_SECS", cls.ttl_secs),
             renew_secs=_env_int("NOOA_SANDBOX_RENEW_SECS", cls.renew_secs),
             ready_timeout_secs=_env_int("NOOA_SANDBOX_READY_TIMEOUT_SECS", cls.ready_timeout_secs),
-            request_timeout_secs=_env_int(
-                "NOOA_SANDBOX_REQUEST_TIMEOUT_SECS", cls.request_timeout_secs
-            ),
+            request_timeout_secs=_env_int("NOOA_SANDBOX_REQUEST_TIMEOUT_SECS", cls.request_timeout_secs),
             max_recreates=_env_int("NOOA_SANDBOX_MAX_RECREATES", cls.max_recreates),
             memory_guard_fraction=float(
                 os.environ.get("NOOA_SANDBOX_MEMORY_GUARD_FRACTION", cls.memory_guard_fraction)
@@ -163,7 +162,6 @@ def tls_context() -> ssl.SSLContext:
     """Verified TLS with hostname check. The server's certificate is self-signed, so
     ``NOOA_SANDBOX_CA_FILE`` (its PEM) is the only trust anchor; unset: system CAs."""
     return ssl.create_default_context(cafile=os.environ.get("NOOA_SANDBOX_CA_FILE") or None)
-
 
 
 def sandbox_gone(exc: BaseException) -> bool:
@@ -381,9 +379,7 @@ class TaskSandbox:
         started = time.monotonic()
 
         async def run(sandbox: Any) -> Any:
-            return await asyncio.wait_for(
-                sandbox.commands.run(script, opts=opts), timeout=timeout + 120.0
-            )
+            return await asyncio.wait_for(sandbox.commands.run(script, opts=opts), timeout=timeout + 120.0)
 
         try:
             execution = await self._call(run)
@@ -401,9 +397,7 @@ class TaskSandbox:
         if not self._hydrating and not await self._healthy(sandbox):
             await self.recover(f"command ended abnormally (exit_code={code})")
             raise SandboxLost("sandbox stopped responding during a command")
-        note = (
-            "[sandbox] command was killed" if code == -1 else "[sandbox] command ended abnormally"
-        )
+        note = "[sandbox] command was killed" if code == -1 else "[sandbox] command ended abnormally"
         return ExecResult(stdout, (stderr + "\n" + note).strip(), 137 if code == -1 else -1)
 
     async def write_bytes(self, path: str, data: Any) -> None:
@@ -417,9 +411,7 @@ class TaskSandbox:
         async def stream(sandbox: Any) -> int:
             total = 0
             with open(destination, "wb") as handle:
-                async for chunk in await sandbox.files.read_bytes_stream(
-                    path, chunk_size=4 * 1024 * 1024
-                ):
+                async for chunk in await sandbox.files.read_bytes_stream(path, chunk_size=4 * 1024 * 1024):
                     handle.write(chunk)
                     total += len(chunk)
             return total
@@ -439,9 +431,7 @@ async def kill_labelled(
     try:
         page = 1
         while True:
-            result = await manager.list_sandbox_infos(
-                SandboxFilter(metadata=labels, page=page, page_size=100)
-            )
+            result = await manager.list_sandbox_infos(SandboxFilter(metadata=labels, page=page, page_size=100))
             for info in result.sandbox_infos:
                 if info.status.state.lower() in {"terminated", "deleted", "failed"}:
                     continue
@@ -474,4 +464,3 @@ async def kill_ids(sandbox_ids: list[str]) -> None:
                     logger.warning("Could not kill sandbox %s: %s", sandbox_id, exc)
     finally:
         await manager.close()
-

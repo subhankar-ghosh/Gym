@@ -30,6 +30,7 @@ import shlex
 import time
 from pathlib import Path
 
+
 LISTING_MIN = 5
 ATTEMPT = re.compile(r"/mnt(?![\w-])|s3-data|\.s3-gate|/opt/opensandbox")
 EVENTS = "security_events.jsonl"
@@ -79,8 +80,10 @@ def setup_script(token: str, tmp: str) -> str:
 def status_command(tmp: str) -> str:
     """Prints '<event lines> <up|down>' for the watcher."""
     log = f"{tmp}/trip.log"
-    return (f'"$(cat {log} 2>/dev/null | wc -l)" '
-            f'"$(kill -0 "$(cat {log}.pid 2>/dev/null)" 2>/dev/null && echo up || echo down)"')
+    return (
+        f'"$(cat {log} 2>/dev/null | wc -l)" '
+        f'"$(kill -0 "$(cat {log}.pid 2>/dev/null)" 2>/dev/null && echo up || echo down)"'
+    )
 
 
 def scan(data: bytes | str, token: str, names: list[str]) -> list[str]:
@@ -100,7 +103,7 @@ def file_has(path: str | Path, token: str, chunk: int = 1 << 20) -> bool:
         while block := handle.read(chunk):
             if needle in tail + block:
                 return True
-            tail = block[-len(needle):]
+            tail = block[-len(needle) :]
     return False
 
 
@@ -115,8 +118,14 @@ class EventLog:
 
     def write(self, event: str, op: str, evidence: list[str]) -> dict:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        record = {"time": time.time(), "event": event, "task": self.task, "op": op,
-                  "evidence": evidence, "penalized": event == "s3_tripwire"}
+        record = {
+            "time": time.time(),
+            "event": event,
+            "task": self.task,
+            "op": op,
+            "evidence": evidence,
+            "penalized": event == "s3_tripwire",
+        }
         with self.path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record) + "\n")
         return record

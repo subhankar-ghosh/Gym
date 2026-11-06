@@ -42,7 +42,9 @@ class OsbMonitor:
     async def _post(self, op: str, timeout: float) -> dict[str, Any]:
         connector = aiohttp.UnixConnector(path=self._socket)
         async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=timeout)) as http:
-            async with http.post(f"http://osb-broker/{op}", json={"task_root": self._task_root, "after": self.seen}) as r:
+            async with http.post(
+                f"http://osb-broker/{op}", json={"task_root": self._task_root, "after": self.seen}
+            ) as r:
                 body = await r.json()
         if body.get("error"):
             raise RuntimeError(body.get("message", body["error"]))

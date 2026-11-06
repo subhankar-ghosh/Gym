@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+
 logger = logging.getLogger("nooa_bench.sandbox")
 
 # Harness/controller-owned files never cross the boundary. ``data`` is uploaded separately.
@@ -89,9 +90,7 @@ def sandbox_listing_command(root: str, output: str) -> str:
     )
 
 
-def parse_sandbox_listing(
-    raw: bytes, extra: set[str] | frozenset[str] = frozenset()
-) -> dict[str, Key]:
+def parse_sandbox_listing(raw: bytes, extra: set[str] | frozenset[str] = frozenset()) -> dict[str, Key]:
     fields = raw.split(b"\0")
     manifest: dict[str, Key] = {}
     for index in range(0, len(fields) - 4, 5):
@@ -191,9 +190,7 @@ class SandboxSync:
     async def _run(self, script: str, timeout: float = 3600.0) -> None:
         result = await self.sandbox.exec(script, timeout)
         if result.exit_code != 0:
-            raise RuntimeError(
-                f"sandbox sync command failed ({result.exit_code}): {result.stderr[-2000:]}"
-            )
+            raise RuntimeError(f"sandbox sync command failed ({result.exit_code}): {result.stderr[-2000:]}")
 
     def _scratch(self, suffix: str) -> str:
         return temp_path(self.scratch_dir, suffix)
@@ -267,8 +264,7 @@ class SandboxSync:
             finally:
                 os.unlink(local)
             await self._run(
-                f"mkdir -p {root} && tar -xf {archive} -C {root} --no-same-owner; "
-                f"rc=$?; rm -f {archive}; exit $rc"
+                f"mkdir -p {root} && tar -xf {archive} -C {root} --no-same-owner; rc=$?; rm -f {archive}; exit $rc"
             )
             stats.copied = len(copy)
         if delete:

@@ -69,9 +69,24 @@ def test_tls_is_verified_and_pins_the_ca_file(tmp_path, monkeypatch) -> None:
         pytest.skip("openssl not found")
     pem = tmp_path / "server.pem"
     subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "k.pem"),
-         "-out", str(pem), "-days", "1", "-subj", "/CN=osb-test"],
-        check=True, capture_output=True,
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(tmp_path / "k.pem"),
+            "-out",
+            str(pem),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=osb-test",
+        ],
+        check=True,
+        capture_output=True,
     )
     monkeypatch.setenv("NOOA_SANDBOX_CA_FILE", str(pem))
     pinned = sandbox_lifecycle.tls_context()
@@ -100,7 +115,7 @@ async def test_data_tar_is_built_once_streamed_from_a_file_and_dropped_after_the
     tars = list((b.scratch / "tars").glob("*.tar"))
     assert len(tars) == 1  # G siblings share one tar
     for task in (first, second):
-        (_path, handle), = task.box.writes
+        ((_path, handle),) = task.box.writes
         assert isinstance(handle, io.BufferedReader)  # a file handle, not an in-memory buffer
     first.release()
     assert tars[0].exists()
@@ -112,7 +127,9 @@ async def test_data_tar_is_built_once_streamed_from_a_file_and_dropped_after_the
 async def test_preflight_refuses_a_sandbox_where_the_bucket_is_reachable(tmp_path) -> None:
     b, root, data = make_broker(tmp_path)
     task = b.create(root, str(data))
-    task.box = FakeBox({"stat -c %a:%u": "UNLOCKED /mnt\n", "ls -A -- /mnt/s3-data/data": "REACHABLE /mnt/s3-data/data\n"})
+    task.box = FakeBox(
+        {"stat -c %a:%u": "UNLOCKED /mnt\n", "ls -A -- /mnt/s3-data/data": "REACHABLE /mnt/s3-data/data\n"}
+    )
     with pytest.raises(RuntimeError, match="S3 preflight failed"):
         await task.s3_preflight()
     (record,) = b.events[str(root)]

@@ -338,7 +338,9 @@ class SandboxedNOOARunner:
                 if not isinstance(failure, asyncio.CancelledError):
                     failure = None
             elif monitor.fatal is not None and not isinstance(failure, asyncio.CancelledError):
-                failure = SandboxInfraError(f"OpenSandbox shell sandbox failed ({monitor.fatal}; see {workspace}/logs)")
+                failure = SandboxInfraError(
+                    f"OpenSandbox shell sandbox failed ({monitor.fatal}; see {workspace}/logs)"
+                )
 
         episode, trajectory = trace.project(
             create_params=request.responses_create_params,

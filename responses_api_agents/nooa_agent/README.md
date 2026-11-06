@@ -106,13 +106,32 @@ worker process (`sandbox/worker.py`, the NOOA image's interpreter), started by `
   the node's servers). Slots are held through lock files in `lock_dir` (node-local), so a crash frees them.
   Thread caps (`OMP_NUM_THREADS` etc.) go in `extra_env`.
 - The policy model server needs `chat_template_kwargs: {truncate_history_thinking: false}`.
+- `opensandbox` (default off): `self.shell` runs in the episode's own OpenSandbox sandbox. Python cells, the
+  relay, `self.gpu` and grading stay on the node. One broker per node (`sandbox/osb/broker.py`, holds the
+  key) serves the worker on `opensandbox.socket` (bound into the jail) and this server on
+  `control_socket`. The broker:
+  - verifies TLS (`NOOA_SANDBOX_CA_FILE` pins the server's self-signed certificate);
+  - sets deny-all egress;
+  - uploads only the staged public data and the validator;
+  - makes `/mnt` (with the shared S3 mount) and `/opt/opensandbox` root-only before any agent command;
+  - refuses the sandbox unless a preflight proves the bucket unreachable;
+  - runs agent commands as uid 1000 with no new privileges, tmpfs masks and Landlock.
+
+  Broker events act on windows. `s3_tripwire` gives the open window the cheat penalty and ends the episode.
+  `sandbox_lost` masks the open window. `sandbox_fatal` and `s3_preflight_failed` mask the open window and
+  end the episode as infrastructure. After the worker stops, the runner asks the broker for a final push
+  before grading. These episodes use `opensandbox.cpu_pinning` (None: unpinned) instead of `cpu_pinning`.
+  Sandbox size comes from the broker: `NOOA_SANDBOX_CPU` (4) and `NOOA_SANDBOX_MEMORY_GIB` (16); thread caps
+  equal the CPUs.
 
 Vendored from the mlebench-nemo00agents repo (keep in sync): `leak_preflight.py`, `landlock_exec.py`,
 `net_bridge.py` (scripts/nooa-rl); `task_timing.py` (scripts/nooa-kaggle-split); `workspace_prompt.py`, `validation_prompt.py`, `split_prompt.py`,
 `instructions.txt`, `vendor/scripts/shared/*`. Ported with marked changes: `remote_gpu_shell.py`, `queue_protocol.py` (scripts/nooa-kaggle-split;
 `queue_wait`: a GPU job's run time counts from its start), `isolate_episode.sh`
 (isolate_task.sh), `validate_submission.sh`, `worker.py` (split_worker_adapter.py). Gym only:
-`relay_secret.py`.
+`relay_secret.py`. `sandbox/osb/`: A2 `sandbox_lifecycle.py`, `sandbox_shell.py`, `sandbox_sync.py`
+(branch a2-opensandbox, scripts/nooa-kaggle-split), `s3_tripwire.py`, `osb_client.py` and `broker.py`
+(scripts/nooa-rl/opensandbox), with marked changes.
 
 Opt-in test of the real worker: `NOOA_TEST_WORKER_PYTHON=<python with nooa, nooa_bench, nooa_cli>` (needs user
 namespaces and Landlock; keep pytest's basetemp outside /tmp).

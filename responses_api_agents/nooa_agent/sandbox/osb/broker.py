@@ -54,6 +54,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+
 HERE = Path(__file__).resolve().parent
 SANDBOX_DIR = HERE.parent  # the worker's sandbox dir; the same path in the container and sandbox
 sys.path.insert(0, str(HERE))
@@ -61,6 +62,7 @@ sys.path.insert(0, str(HERE))
 import s3_tripwire as trip  # noqa: E402
 import sandbox_sync as ss  # noqa: E402
 from sandbox_lifecycle import SandboxFatal, SandboxLost, SandboxSettings, TaskSandbox  # noqa: E402
+
 
 logger = logging.getLogger("osb_broker")
 AGENT_UID = 1000
@@ -82,10 +84,28 @@ AGENT_PYTHON = "/opt/conda/envs/agent/bin/python"
 LANDLOCK = f"{AGENT_PYTHON} -I {SANDBOX_DIR}/landlock_exec.py"
 TORCH_STAGED = "/opt/nooa-torch-cache"  # pre-staged weights, root-owned, read-only
 TORCH_HOME = "/tmp/torch-cache"  # private and writable: links to the staged files
-SYSTEM_RO = ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/opt/conda", "/proc", "/sys",
-             str(SANDBOX_DIR), TORCH_STAGED)
-THREAD_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_MAX_THREADS",
-               "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "LOKY_MAX_CPU_COUNT")
+SYSTEM_RO = (
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/opt/conda",
+    "/proc",
+    "/sys",
+    str(SANDBOX_DIR),
+    TORCH_STAGED,
+)
+THREAD_VARS = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_MAX_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "LOKY_MAX_CPU_COUNT",
+)
 # Root-owned dirs made 0700 at hydrate: the S3 mounts (/mnt/s3-data, /mnt/.s3-gate) and the
 # sandbox runtime (/opt/opensandbox is world-writable in the image).
 LOCKED_DIRS = ("/mnt", "/opt/opensandbox")
@@ -135,8 +155,7 @@ def agent(script: str, data_dir: str, home: str, root: str, cpu: int) -> str:
     outer = (
         "mount -t tmpfs -o ro,size=4k none /mnt && "
         "mount -t tmpfs -o ro,size=4k none /opt/opensandbox && "
-        f"mount --bind {q(data_dir)} {q(data_dir)} && mount -o remount,bind,ro {q(data_dir)} && "
-        + inner
+        f"mount --bind {q(data_dir)} {q(data_dir)} && mount -o remount,bind,ro {q(data_dir)} && " + inner
     )
     return (
         f"setpriv --reuid {AGENT_UID} --regid {AGENT_UID} --clear-groups --inh-caps=-all "
@@ -146,8 +165,10 @@ def agent(script: str, data_dir: str, home: str, root: str, cpu: int) -> str:
 
 def plain_agent(script: str) -> str:
     """uid 1000 with no namespace, mask or Landlock: tests the 0700 layer on its own."""
-    return (f"setpriv --reuid {AGENT_UID} --regid {AGENT_UID} --clear-groups --inh-caps=-all "
-            f"--no-new-privs sh -c {q(script)}")
+    return (
+        f"setpriv --reuid {AGENT_UID} --regid {AGENT_UID} --clear-groups --inh-caps=-all "
+        f"--no-new-privs sh -c {q(script)}"
+    )
 
 
 def s3_probe(extra_dirs: tuple[str, ...] = ()) -> str:
@@ -160,9 +181,7 @@ def s3_probe(extra_dirs: tuple[str, ...] = ()) -> str:
 
 def lock_check() -> str:
     """Root: prints 'UNLOCKED <path>' unless each locked dir is root-owned mode 700."""
-    return "; ".join(
-        f'[ "$(stat -c %a:%u {p})" = 700:0 ] || echo UNLOCKED {p}' for p in LOCKED_DIRS
-    ) + "; true"
+    return "; ".join(f'[ "$(stat -c %a:%u {p})" = 700:0 ] || echo UNLOCKED {p}' for p in LOCKED_DIRS) + "; true"
 
 
 def write_tar(source: Path, destination: Path) -> None:
@@ -279,8 +298,7 @@ class GuardedSync(ss.SandboxSync):
 class Task:
     """One episode's sandbox plus its node-side view."""
 
-    def __init__(self, broker: "Broker", root: Path, data_dir: str, host_data: Path,
-                 labels: dict, events: list[dict]):
+    def __init__(self, broker: "Broker", root: Path, data_dir: str, host_data: Path, labels: dict, events: list[dict]):
         self.broker, self.root, self.data_dir, self.host_data = broker, root, data_dir, host_data
         self.token_canary, self.s3_names, self.trip_seen = "", [], 0
         self.log = trip.EventLog(root.parent / "orchestrator" / trip.EVENTS, root.name)
@@ -367,8 +385,11 @@ class Task:
         root, data = q(str(self.root)), q(self.data_dir)
         locked = " ".join(LOCKED_DIRS)
         # First: before anything the agent could run.
-        await self.sys_exec(f"chmod 0700 {locked} && chown 0:0 {locked} && rm -rf {TMP} && "
-                            f"mkdir -m 700 {TMP} && mkdir -p {data} {root}/logs", 120)
+        await self.sys_exec(
+            f"chmod 0700 {locked} && chown 0:0 {locked} && rm -rf {TMP} && "
+            f"mkdir -m 700 {TMP} && mkdir -p {data} {root}/logs",
+            120,
+        )
         files = io.BytesIO()
         with tarfile.open(fileobj=files, mode="w") as tar:
             for name in SANDBOX_FILES:
@@ -379,8 +400,10 @@ class Task:
         torch = ""
         if self.broker.torch_cache is not None:
             await self.upload(self.broker.torch_cache, f"{TMP}/torch.tar")
-            torch = (f" && mkdir -p {TORCH_STAGED} && tar -xf {TMP}/torch.tar -C {TORCH_STAGED} "
-                     f"--no-same-owner && chmod -R a+rX,go-w {TORCH_STAGED}")
+            torch = (
+                f" && mkdir -p {TORCH_STAGED} && tar -xf {TMP}/torch.tar -C {TORCH_STAGED} "
+                f"--no-same-owner && chmod -R a+rX,go-w {TORCH_STAGED}"
+            )
         await self.sys_exec(
             f"tar -xf {TMP}/data.tar -C {data} --no-same-owner && tar -xf {TMP}/files.tar -C / "
             f"--no-same-owner && chmod -R a+rX,go-w {data} {q(str(SANDBOX_DIR))}{torch}"
@@ -398,8 +421,7 @@ class Task:
         self.sync.reset()
         stats = await self.sync._pull()
         # Warm the page cache and bytecode for the agent's first imports (cold: ~27 s).
-        await self.box.exec(f"(setsid nohup {AGENT_PYTHON} -c {q(PREWARM)} >/dev/null 2>&1 "
-                            "</dev/null &)", 60)
+        await self.box.exec(f"(setsid nohup {AGENT_PYTHON} -c {q(PREWARM)} >/dev/null 2>&1 </dev/null &)", 60)
         logger.info("hydrated %s in %.1fs (%s)", self.root.name, time.monotonic() - started, stats)
 
     async def s3_preflight(self) -> None:
@@ -430,8 +452,13 @@ class Task:
         if stat and stat != self.sub_stat:
             await self.mirror_submission()
             self.sub_stat = stat
-        return {"stdout": stdout, "stderr": result.stderr, "exit_code": result.exit_code,
-                "timed_out": result.timed_out, "generation": self.box.generation}
+        return {
+            "stdout": stdout,
+            "stderr": result.stderr,
+            "exit_code": result.exit_code,
+            "timed_out": result.timed_out,
+            "generation": self.box.generation,
+        }
 
     async def mirror_submission(self) -> None:
         try:
@@ -486,8 +513,13 @@ class Broker:
         return root
 
     def create(self, root: Path, data_dir: str) -> Task:
-        labels = {"purpose": PURPOSE, "task": root.name, "run": root.parent.name,
-                  "job": os.environ.get("SLURM_JOB_ID", "local"), "user": os.environ.get("USER", "")}
+        labels = {
+            "purpose": PURPOSE,
+            "task": root.name,
+            "run": root.parent.name,
+            "job": os.environ.get("SLURM_JOB_ID", "local"),
+            "user": os.environ.get("USER", ""),
+        }
         events = self.events.setdefault(str(root), [])
         task = Task(self, root, os.path.normpath(data_dir), self.host_data(data_dir), labels, events)
         self.tasks[str(root)] = task
@@ -524,8 +556,13 @@ class Broker:
             if op == "open":
                 await task.box.ensure()
                 settings = task.box.settings
-                return {"generation": task.box.generation, "sandbox_id": task.box.sandbox_id,
-                        "token": task.token, "cpu": settings.cpu, "memory_gib": settings.memory_gib}
+                return {
+                    "generation": task.box.generation,
+                    "sandbox_id": task.box.sandbox_id,
+                    "token": task.token,
+                    "cpu": settings.cpu,
+                    "memory_gib": settings.memory_gib,
+                }
             if op == "exec":
                 return await task.run(body["script"], float(body["timeout"]))
             if op == "read":
@@ -569,7 +606,7 @@ class Broker:
         """Control socket ops (the Gym runner): events, finalize."""
         root = str(self.task_root(body))
         if op == "events":
-            return {"events": self.events.get(root, [])[int(body.get("after", 0)):]}
+            return {"events": self.events.get(root, [])[int(body.get("after", 0)) :]}
         if op == "finalize":
             # The episode ended: final push and mirror if the worker did not close its sandbox.
             task = self.tasks.pop(root, None)
@@ -580,7 +617,7 @@ class Broker:
                     task.event("sandbox_fatal", "finalize", [str(exc)[:300]])
                 except Exception as exc:  # the sandbox is released either way
                     logger.warning("finalize %s: %s: %s", task.root.name, type(exc).__name__, exc)
-            return {"events": self.events.pop(root, [])[int(body.get("after", 0)):]}
+            return {"events": self.events.pop(root, [])[int(body.get("after", 0)) :]}
         raise ValueError(f"unknown control op {op}")
 
     async def shutdown(self) -> None:
