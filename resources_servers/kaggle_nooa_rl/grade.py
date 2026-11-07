@@ -83,10 +83,10 @@ def raw_score(submission: Path, private: Path) -> tuple[float | None, str]:
     return float(value), ""
 
 
-def grade(submission: Path, private: Path) -> Grade:
+def grade(submission: Path, private: Path, anchors_file: str = "anchors.json") -> Grade:
     try:
         meta = json.loads((private / "meta.json").read_text())
-        anchors = json.loads((private / "anchors.json").read_text())
+        anchors = json.loads((private / anchors_file).read_text())
         value, reason = raw_score(submission, private)
     except Exception as exc:  # missing anchors, unsupported metric, grader bug
         return Grade("infra_error", reason=f"{type(exc).__name__}: {exc}"[:200])

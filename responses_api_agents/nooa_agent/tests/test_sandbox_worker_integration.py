@@ -268,3 +268,74 @@ async def test_command_cap_in_the_real_worker(tmp_path: Path) -> None:
     assert len(requests) == 3
     assert "The cell was stopped at its deadline" in json.dumps(requests[1]["input"])
     assert "COMMAND TIME LIMIT" in json.dumps(requests[0]["input"])
+
+
+LONG_CELL = """
+print("A" * 20000 + "B" * 20000)
+"""
+
+
+@pytest.mark.asyncio
+async def test_tool_output_cap_and_reply_cap_in_the_real_worker(tmp_path: Path) -> None:
+    """A 40,000-char cell output reaches the model as its first and last 8,000 chars with a
+    one-line marker. Each call asks for at most the sandbox's max_tokens, even when the
+    trainer's request asks for more."""
+    runs = tmp_path / "runs"
+    workspace = runs / "episodes" / "e1"
+    data = tmp_path / "stage" / "task-1"
+    for path in (workspace / "code", workspace / "submission", workspace / "logs", workspace / "task/tmp", data):
+        path.mkdir(parents=True)
+    (data / "sample_submission.csv").write_text("id,y\n1,0\n")
+    (data / "description.md").write_text("# task-1\nPredict y.")
+    (workspace / "data").symlink_to(data, target_is_directory=True)
+    replies = [
+        call(1, "execute_python", {"code": LONG_CELL}),
+        call(
+            2,
+            "return_result",
+            {"result": {"solution_description": "cap", "evidence": "ran", "command_to_verify": "true"}},
+        ),
+    ]
+    requests: list[dict] = []
+
+    async def post(*, json: object, **_: object) -> FakeHTTPResponse:
+        requests.append(json.model_dump(mode="json", exclude_none=True))
+        return FakeHTTPResponse(replies[min(len(requests), len(replies)) - 1])
+
+    client = AsyncMock()
+    client.post = AsyncMock(side_effect=post)
+    sandbox = NOOASandboxConfig(
+        python=WORKER_PYTHON,
+        landlock_read_only=interpreter_paths(WORKER_PYTHON),
+        socket_dir=f"/tmp/nooa-relay-test-{os.getpid()}",
+        shell_init="true",
+        preflight=False,
+        max_iterations=6,
+        max_tokens=16384,
+        time_limit_secs=600,
+        context_window=262144,
+    )
+    runner = SandboxedNOOARunner(
+        sandbox=sandbox, server_client=client, model_server_name="policy", max_policy_calls=10
+    )
+    seed = {"workspace": str(workspace), "runs_root": str(runs), "data_dir": str(data), "stage_root": str(data.parent)}
+    await runner.run(
+        NOOARunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
+                input="Solve the task.", max_output_tokens=32768
+            ),
+            model_url_path="/v1/responses",
+            seed=seed,
+        )
+    )
+    assert len(requests) == 2
+    assert [request["max_output_tokens"] for request in requests] == [16384, 16384]
+    # The cell's output is the user message after the tool result ("status: complete").
+    output = json.dumps(requests[1]["input"])
+    # 40,001 chars (print adds a newline): the first 8,000 and the last 8,000 are kept.
+    marker = (
+        "[... 24,001 of 40,001 chars omitted (output cap 16,000 chars); "
+        "to read more, write the output to a file and use grep/head/tail on it ...]"
+    )
+    assert marker in output and "A" * 8000 in output and "B" * 7999 in output
+    assert "A" * 8001 not in output and "B" * 8000 not in output and "<truncated-output>" not in output

@@ -31,3 +31,19 @@ def test_node_a_agent_is_the_node_b_agent_with_its_own_cpu_layout() -> None:
     sandbox = node_b["nooa"]["sandbox"]
     assert (sandbox["max_shell_secs"], sandbox["max_gpu_secs"], sandbox["max_gpu_queue_secs"]) == (1200, 3600, 1800)
     NOOASandboxConfig(**{**node_a["nooa"]["sandbox"], "python": "/x", "cpu_pinning": pin_a})
+
+
+def test_episode_caps_iterations_400_and_replies_16k() -> None:
+    for file, name in [
+        ("kaggle_nooa_rl.yaml", "kaggle_nooa_rl_agent"),
+        ("kaggle_nooa_rl_agent_node_a.yaml", "kaggle_nooa_rl_agent_a"),
+    ]:
+        config = agent(file, name)
+        sandbox = config["nooa"]["sandbox"]
+        assert (sandbox["max_iterations"], sandbox["max_tokens"]) == (400, 16384)
+        assert config["max_policy_calls"] > sandbox["max_iterations"]  # room for model-call retries
+
+
+def test_grader_reads_anchors_json_unless_configured() -> None:
+    server = OmegaConf.load(CONFIGS / "kaggle_nooa_rl.yaml").kaggle_nooa_rl.resources_servers.kaggle_nooa_rl
+    assert server.anchors_file == "anchors.json"

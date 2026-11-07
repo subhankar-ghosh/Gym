@@ -480,6 +480,7 @@ class GymResponsesLLM(UnifiedLLM):
         call_retries: int = 0,
         append_only: bool | None = None,
         max_context_tokens: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
         super().__init__(model=model)
         self._server_client = server_client
@@ -500,6 +501,9 @@ class GymResponsesLLM(UnifiedLLM):
         self._history = AppendOnlyHistory() if append_only else None
         # RL mode (append-only): cap each call's output to the room left in the context.
         self._max_context_tokens = max_context_tokens
+        # Reply cap per call (NOOA's max_tokens): applies even when the trainer's
+        # max_output_tokens override is larger. Output = min(this, trainer's value, room).
+        self._max_output_tokens = max_output_tokens
         self._context_full: PolicyContextFull | None = None
         # RL mode (windows): only one strict chain of calls is trained; see StrictChain.
         self._chain = StrictChain() if windows is not None else None
@@ -648,6 +652,9 @@ class GymResponsesLLM(UnifiedLLM):
 
         # Explicit Gym rollout controls take precedence over NOOA's per-call settings.
         request.update(self._sampling_overrides)
+        if self._max_output_tokens is not None:
+            asked = request.get("max_output_tokens") or self._max_output_tokens
+            request["max_output_tokens"] = min(asked, self._max_output_tokens)
         if self._max_context_tokens is not None and projection is not None:
             prompt = self._prompt_tokens(projection, request)
             room = self._max_context_tokens - prompt - CONTEXT_MARGIN_TOKENS

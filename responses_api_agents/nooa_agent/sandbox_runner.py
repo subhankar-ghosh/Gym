@@ -236,6 +236,7 @@ class SandboxedNOOARunner:
             call_timeout_secs=config.model_call_timeout_secs,
             call_retries=config.model_call_retries,
             max_context_tokens=config.context_window,
+            max_output_tokens=config.max_tokens,
         )
         osb = config.opensandbox
         monitor = None if osb is None else OsbMonitor(osb.control_socket, str(workspace), request.windows)

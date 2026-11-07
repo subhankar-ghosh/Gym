@@ -120,6 +120,25 @@ def test_hash_changes_with_the_file_and_grade_scores_a_copy(tmp_path: Path, priv
     assert verified["reward"] == pytest.approx(-0.2)
 
 
+def test_grade_reads_the_configured_anchors_file(tmp_path: Path, private_root: Path) -> None:
+    # v2 anchors live next to the old file under a new name; the old file stays the default.
+    (private_root / "task-1" / "anchors-v2.json").write_text(json.dumps({"z_triv": 0.75, "z_ref": 0.85}))
+    submission = tmp_path / "sub.csv"
+    labels = list(TRUTH)
+    labels[:10] = ["1" if y == "0" else "0" for y in labels[:10]]  # 90% accuracy
+    write_csv(submission, labels)
+    assert grade(submission, private_root / "task-1").q == pytest.approx(0.75)
+    assert grade(submission, private_root / "task-1", "anchors-v2.json").q == pytest.approx(1.5)
+    assert grade(submission, private_root / "task-1", "missing.json").status == "infra_error"
+
+    client = make_client(tmp_path / "v2", private_root, anchors_file="anchors-v2.json")
+    cookies = client.post("/seed_session", json={"task_id": "task-1"}).cookies
+    workspace = next((tmp_path / "v2" / "workspaces" / "episodes").iterdir())
+    write_csv(workspace / "submission" / "submission.csv", labels)
+    graded = client.post("/grade_submission", cookies=cookies).json()
+    assert (graded["status"], graded["q"]) == ("credit", pytest.approx(1.5))
+
+
 def test_grade_without_seed_is_an_infra_error(tmp_path: Path, private_root: Path) -> None:
     client = make_client(tmp_path, private_root)
     assert client.post("/grade_submission").json()["status"] == "infra_error"

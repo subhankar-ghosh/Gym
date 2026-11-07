@@ -21,9 +21,9 @@ submission/, logs/, task/tmp/, and ``data`` -> the staged task data) and stages 
 sandbox writes ``submission/submission.csv`` in the workspace.
 
 Grading copies the file out (no symlinks, FIFOs or other file types are followed) and scores the
-copy against ``<private_root>/<task_id>/`` (answers.csv, meta.json, anchors.json). This server is
-the trusted side: it is the only one that reads the private bank. Scores go only to the agent
-server, which never shows them to the policy.
+copy against ``<private_root>/<task_id>/`` (answers.csv, meta.json and ``anchors_file``, default
+anchors.json). This server is the trusted side: it is the only one that reads the private bank.
+Scores go only to the agent server, which never shows them to the policy.
 """
 
 from __future__ import annotations
@@ -64,6 +64,8 @@ TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 class KaggleNOOARLConfig(BaseResourcesServerConfig):
     workspace_root: str
     private_root: str
+    # Anchors file in <private_root>/<task_id>/ (e.g. anchors-v2.json for a new anchor set).
+    anchors_file: str = "anchors.json"
     # Task data staging; without public_root the workspace gets no data (unit tests).
     public_root: str | None = None
     descriptions_root: str | None = None
@@ -231,7 +233,8 @@ class KaggleNOOARLResourcesServer(SimpleResourcesServer):
             # Grade a copy, so later writes by the agent cannot change what was scored.
             copy = Path(tmp) / "submission.csv"
             digest = await asyncio.to_thread(_copy_submission, self._workspace(request), copy)
-            result = await asyncio.to_thread(grade, copy, Path(self.config.private_root) / task_id)
+            private = Path(self.config.private_root) / task_id
+            result = await asyncio.to_thread(grade, copy, private, self.config.anchors_file)
             return GradeSubmissionResponse(hash=digest, **asdict(result))
 
     async def verify(self, request: Request, body: KaggleVerifyRequest) -> KaggleVerifyResponse:

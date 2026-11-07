@@ -55,7 +55,9 @@ def reply(n: int, input_tokens: int, output_tokens: int) -> dict:
     ).model_dump(mode="json")
 
 
-def make(max_context: int, replies: list[Any]) -> tuple[GymResponsesLLM, list[dict]]:
+def make(
+    max_context: int, replies: list[Any], max_output: int | None = None, overrides: dict | None = None
+) -> tuple[GymResponsesLLM, list[dict]]:
     sent: list[dict] = []
 
     async def post(*, json: Any, **_: Any) -> FakeHTTPResponse:
@@ -71,6 +73,8 @@ def make(max_context: int, replies: list[Any]) -> tuple[GymResponsesLLM, list[di
         state=RolloutLLMState(max_policy_calls=10),
         cookies={},
         max_context_tokens=max_context,
+        max_output_tokens=max_output,
+        sampling_overrides=overrides,
     )
     return llm, sent
 
@@ -118,3 +122,28 @@ async def test_server_context_full_is_not_sent_again() -> None:
         with pytest.raises(PolicyContextFull):
             await turn(llm, messages)
     assert len(sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_reply_cap_is_min_of_nooa_max_tokens_trainer_override_and_room() -> None:
+    # The trainer asks for 32,768 (max_new_tokens override); NOOA's max_tokens 16,384 wins.
+    llm, sent = make(
+        262_144,
+        [
+            FakeHTTPResponse(reply(1, 20_000, 3_000)),
+            FakeHTTPResponse(reply(2, 250_000, 2_000)),
+            FakeHTTPResponse(reply(3, 1, 1)),
+        ],
+        max_output=16_384,
+        overrides={"max_output_tokens": 32_768},
+    )
+    messages = [{"role": "user", "content": "task"}]
+    await turn(llm, messages)
+    assert sent[0]["max_output_tokens"] == 16_384
+    await turn(llm, messages)
+    assert sent[1]["max_output_tokens"] == 16_384  # room ~239k
+    await turn(llm, messages)
+    # Room after 252,000 tokens: below the cap, so the room is used.
+    new_items = sent[2]["input"][len(sent[1]["input"]) + 1 :]
+    room = 262_144 - 252_000 - _estimate_tokens(new_items) - CONTEXT_MARGIN_TOKENS
+    assert 1024 <= sent[2]["max_output_tokens"] == room < 16_384

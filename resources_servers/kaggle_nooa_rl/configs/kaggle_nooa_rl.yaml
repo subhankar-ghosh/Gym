@@ -18,6 +18,7 @@ kaggle_nooa_rl:
       public_root: ???  # public bank: <public_root>/<task_id>/
       descriptions_root: ???  # <descriptions_root>/<task_id>.md
       stage_root: ???  # staged task data, built once per task (hard links)
+      anchors_file: anchors.json  # read from <private_root>/<task_id>/; anchors-v2.json for v2 anchors
 
 kaggle_nooa_rl_agent:
   responses_api_agents:
@@ -31,9 +32,9 @@ kaggle_nooa_rl_agent:
         name: policy_model
       window_rl: true
       episode_registry_dir: ???  # hidden from every sandbox
-      # Rollout caps = eval caps: NOOA stops at 120 iterations (and 12600 s = 3.5 h active
+      # Rollout caps = eval caps: NOOA stops at 400 iterations (and 12600 s = 3.5 h active
       # time); the rest is room for model-call retries.
-      max_policy_calls: 160
+      max_policy_calls: 440
       # Backstop above NOOA's own 12600 s active-time limit plus startup and preflight.
       run_timeout_secs: 14400
       nooa:
@@ -68,9 +69,9 @@ kaggle_nooa_rl_agent:
             lock_dir: /dev/shm/nooa-cpu-slots
           hide_paths: []
           append_only_history: true
-          max_iterations: 120
+          max_iterations: 400
           max_retries: 30
-          max_tokens: 32768
+          max_tokens: 16384  # per model call; also caps the room clamp (gym_llm)
           cell_timeout_secs: 2400
           # Window RL command caps (not eval caps yet). A shell command stops at 1200 s. A GPU
           # command gets 3600 s of run time from its start on the GPU, after up to 1800 s in the

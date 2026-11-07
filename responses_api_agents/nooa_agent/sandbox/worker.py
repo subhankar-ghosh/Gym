@@ -44,10 +44,12 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import nooa.runtime.actor as nooa_actor  # noqa: E402
 import nooa.unifiedllm as unifiedllm_pkg  # noqa: E402
 import nooa_bench.mlebench_adapter as adapter  # noqa: E402
 from nooa import Context  # noqa: E402
-from nooa.agentdoc import doc  # noqa: E402
+from nooa.agentdoc import TruncatingStringIO, doc  # noqa: E402
+from nooa.config.truncation_config import CaptureConfig, TruncationConfig  # noqa: E402
 from nooa.errors.formatting import format_error_for_llm  # noqa: E402
 from nooa.tools.shell_tools import ShellResult, ShellTools  # noqa: E402
 from nooa.unifiedllm import LLMResponse, ToolCall, UnifiedLLM  # noqa: E402
@@ -107,6 +109,25 @@ def gpu_limit_note() -> str:
         f"counted, up to {MAX_GPU_QUEUE_SECS:.0f}s). Make it shorter: fewer epochs, a smaller "
         "model or input size, early stopping, checkpoints saved to files.]"
     )
+
+
+# ---- tool-output cap -------------------------------------------------------------------
+# A cell's printed output (what the model reads back) keeps at most TOOL_OUTPUT_CAP_CHARS: the
+# first and last halves, joined by a one-line marker. NOOA's default (50,000 chars per cell)
+# let single steps add 10-50k tokens to the context. Eval's split adapter does the same.
+TOOL_OUTPUT_CAP_CHARS = 16_000
+
+
+class ToolOutputCap(TruncatingStringIO):
+    def _format_truncation_notice(self, head, tail, total, head_chars, tail_chars, dropped) -> str:
+        return (
+            f"{head}\n[... {dropped:,} of {total:,} chars omitted (output cap {self._limit:,} chars); "
+            f"to read more, write the output to a file and use grep/head/tail on it ...]\n{tail}"
+        )
+
+
+nooa_actor._make_capture_buffer = lambda limit, tail_chars, file_backed: ToolOutputCap(limit, tail_chars)
+TOOL_OUTPUT_TRUNCATION = TruncationConfig(capture=CaptureConfig(max_stdout=TOOL_OUTPUT_CAP_CHARS))
 
 
 # ---- relay LLM -------------------------------------------------------------------------
@@ -412,7 +433,7 @@ def detect_sandbox_compute() -> adapter.ComputeEnvironment:
 adapter.detect_compute_environment = detect_sandbox_compute
 
 
-class SandboxBenchAgent(PackagedBenchAgent):
+class SandboxBenchAgent(PackagedBenchAgent, truncation=TOOL_OUTPUT_TRUNCATION):
     """BenchAgent with CPU-local ``shell``, optional remote ``gpu``, per-turn snapshots."""
 
     def _seed_todos(self) -> None:
