@@ -30,23 +30,31 @@ chain.
 
 Set `window_rl: true` to cut each episode into windows. A window is the policy calls between two changes of the
 task's submission file. Its reward is the change in file value (no credit = -0.2, credit = min(q, 1.25)), so an
-episode's window rewards add up to value(final file) + 0.2.
+episode's window rewards add up to value(final file) - value(start file). The start file is the one present before
+the first policy call (NOOA's copy of the sample submission; no file = -0.2). It is graded once and closes no window.
 
 - Before each policy call, the agent asks the resources server for `/submission_hash`. When the hash changed, it calls
   `/grade_submission` and closes a window. Scores never reach the policy.
 - `/run` is a long poll. Send `episode_id` and `after` (default 0). The first call starts the episode in the
   background. Each call returns window `after + 1` as a normal rollout result, with `reward`, `terminal_response_id`
   (the window's last policy call) and `ng_window`. Sending the same `after` again returns the same window.
-- The last window has `ng_window.final: true`. It is graded on every end: normal return, `run_timeout`,
-  `policy_budget_exceeded`, `context_full` (model server 400) and agent errors. These ends carry
+- The last window has `ng_window.final: true`. It is graded on every end: normal return (`completed`), `run_timeout`,
+  `link_end`, `policy_budget_exceeded`, `context_full` (model server 400) and agent errors. These ends carry
   `nooa_termination_reason` and no failure class. Infrastructure errors mask the window (`ng_window.masked: true`).
+- The final tail (calls after the last file change) is masked: it is not trained. A cheat attempt in it still gets
+  the cheat penalty. So the last window is trained only if the file changed in it.
+- `ng_window` also has `q`, `grade_status` and `grade_reason`: the raw grade of the file that closed the window
+  (null for the tail).
 - `episode_registry_dir` keeps one JSON file per episode, saved after every policy call. After a restart, finished
   windows are served from it, and an unfinished episode ends with one masked final window (`agent_restarted`). It is not
   resumed: the running NOOA call (CodeAct history and namespace) exists only in the old process.
 - A poll with `after > 0` for an episode this server does not know returns 404.
 - `POST /suspend_all` (before a trainer checkpoint) holds every running episode at its next policy call and returns
-  once in-flight calls finished. `POST /resume_all` masks each window that spans the pause, re-grades the file (so the
-  next window's reward starts from it), extends the episode timeout by the pause, and continues.
+  once in-flight calls finished. `POST /resume_all` extends the episode timeout by the pause and continues. The open
+  window stays open: same process, same file.
+- `POST /end_all` (before the trainer job's last checkpoint) pauses every running episode, then ends it like a
+  `run_timeout` with reason `link_end`: the file is graded and the episode's last windows are emitted. It returns
+  when they are. An episode still starting is only paused.
 
 `resources_servers/kaggle_nooa_rl` implements the two routes for Kaggle tasks.
 

@@ -27,7 +27,9 @@ from responses_api_agents.nooa_agent.windows import (
     CHEAT_PENALTY,
     MAX_Q,
     NO_CREDIT,
+    ClosedWindow,
     Grade,
+    Window,
     WindowCutter,
     WindowRecorder,
     file_value,
@@ -79,12 +81,12 @@ def test_example_episode() -> None:
     turns += [("d", None)] * 3
     windows = run(turns)
     assert [(w.first_turn, w.last_turn) for w in windows] == [(0, 6), (7, 14), (15, 19), (20, 22), (23, 25)]
-    assert rounded(windows) == [0.5, 0.25, -0.75, 0.8, 0.0]
-    assert sum(rounded(windows)) == pytest.approx(0.60 - NO_CREDIT)
+    assert rounded(windows) == [0.5, 0.25, -0.75, 0.8, None]  # the unchanged tail is masked
+    assert sum(rounded(windows)[:-1]) == pytest.approx(0.60 - NO_CREDIT)
 
 
 def test_no_file_and_deleted_file() -> None:
-    assert [(w.first_turn, w.last_turn, w.reward) for w in run([(None, None)] * 5)] == [(0, 4, 0.0)]
+    assert [(w.first_turn, w.last_turn, w.reward) for w in run([(None, None)] * 5)] == [(0, 4, None)]
     assert rounded(run([("a", credit(0.4)), (None, None)])) == [0.6, -0.6]
 
 
@@ -184,20 +186,75 @@ async def test_three_file_changes_give_three_windows_with_their_last_calls() -> 
     assert [w.window.value for w in windows] == [0.30, 0.55, 0.60]
     # Grading is only asked for when the hash changed.
     assert resources.paths.count("/grade_submission") == 3
-    assert resources.paths.count("/submission_hash") == 6
+    assert resources.paths.count("/submission_hash") == 7  # once before the first call, then after each
 
 
 @pytest.mark.asyncio
-async def test_unchanged_tail_closes_with_zero_reward() -> None:
+async def test_unchanged_tail_is_masked() -> None:
     resources = FakeResources({"a": 0.5})
     llm, recorder, emitted = llm_with_windows(resources, {1: "a"})
     for _ in range(3):
         await solve(llm)
     closed = await recorder.close()
-    assert [(w.first_call_id, w.last_call_id, w.window.reward) for w in emitted + closed] == [
-        ("response-1", "response-1", pytest.approx(0.7)),
-        ("response-2", "response-3", 0.0),
+    assert [(w.first_call_id, w.last_call_id, w.window.reward, w.masked) for w in emitted + closed] == [
+        ("response-1", "response-1", pytest.approx(0.7), False),
+        ("response-2", "response-3", None, True),
     ]
+
+
+def test_final_tail_is_masked_but_a_cheat_attempt_in_it_is_penalized() -> None:
+    cutter = WindowCutter()
+    cutter.after_turn(0, "a", lambda: credit(0.4))
+    assert cutter.finish(2).reward is None
+    cheating = WindowCutter()
+    cheating.after_turn(0, "a", lambda: credit(0.4))
+    cheating.flag_cheat_attempt()
+    tail = cheating.finish(2)
+    assert (tail.reward, tail.cheat_attempt) == (CHEAT_PENALTY, True)
+
+
+def test_seeded_file_closes_no_window_and_is_the_first_baseline() -> None:
+    cutter = WindowCutter()
+    cutter.seed("sample", lambda: Grade("no_credit", reason="constant prediction"))
+    assert cutter.after_turn(0, "sample", lambda: credit(0.9)) is None
+    first = cutter.after_turn(1, "a", lambda: credit(0.4))
+    assert (first.first_turn, first.last_turn, round(first.reward, 6)) == (0, 1, 0.6)
+    # A sample that grades with credit is the baseline too.
+    credited = WindowCutter()
+    credited.seed("sample", lambda: credit(0.3))
+    assert round(credited.after_turn(0, "a", lambda: credit(0.4)).reward, 6) == 0.1
+
+
+@pytest.mark.asyncio
+async def test_file_present_before_the_first_call_gives_no_one_call_window() -> None:
+    """NOOA copies the sample submission before its first call: it seeds the cutter."""
+    resources = FakeResources({"sample": -1.0, "a": 0.5})
+    resources.file = "sample"
+    llm, recorder, emitted = llm_with_windows(resources, {3: "a"})
+    for _ in range(4):
+        await solve(llm)
+    closed = await recorder.close()
+    windows = emitted + closed
+    assert [(w.index, w.first_call_id, w.last_call_id) for w in windows] == [
+        (1, "response-1", "response-3"),
+        (2, "response-4", "response-4"),
+    ]
+    assert rounded([w.window for w in windows]) == [0.7, None]  # 0.5 - NO_CREDIT (the sample's value)
+    assert resources.paths.count("/grade_submission") == 2  # the sample once, then "a"
+
+
+@pytest.mark.asyncio
+async def test_window_records_the_raw_grade() -> None:
+    resources = FakeResources({"a": 3.0})
+    llm, recorder, emitted = llm_with_windows(resources, {1: "a"})
+    await solve(llm)
+    await solve(llm)
+    closed = await recorder.close()
+    first, tail = (w.to_json() for w in emitted + closed)
+    assert (first["value"], first["q"], first["grade_status"], first["grade_reason"]) == (MAX_Q, 3.0, "credit", "")
+    assert (tail["q"], tail["grade_status"], tail["grade_reason"]) == (None, None, None)
+    nan = ClosedWindow(1, Window(0, 0, NO_CREDIT, 0.0, grade=Grade("credit", float("nan"))), None, None)
+    assert nan.to_json()["q"] is None  # JSON has no NaN
 
 
 @pytest.mark.asyncio

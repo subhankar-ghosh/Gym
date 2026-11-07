@@ -124,7 +124,8 @@ async def test_worker_episode_gives_windows_and_replays_exact_model_output(tmp_p
     assert rewards == pytest.approx([0.7, 0.4, 0.0])
     assert [w.model_extra["terminal_response_id"] for w in windows] == ["response-1", "response-2", "response-3"]
     final = windows[-1]
-    assert NG_FAILURE_CLASS_KEY not in final.model_extra and final.model_extra[NOOA_TERMINATION_REASON_KEY] is None
+    assert NG_FAILURE_CLASS_KEY not in final.model_extra
+    assert final.model_extra[NOOA_TERMINATION_REASON_KEY] == "completed"
     # The echoed turn was replaced by the stored Gym output (function_call item with its id).
     third = model_requests[2]["input"]
     assert {"call-1", "call-2"} <= {item.get("call_id") for item in third if item.get("type") == "function_call"}

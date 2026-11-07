@@ -466,6 +466,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         app = super().setup_webserver()
         app.post("/suspend_all")(self.suspend_all)
         app.post("/resume_all")(self.resume_all)
+        app.post("/end_all")(self.end_all)
         return app
 
     def _live_recorders(self) -> list[tuple[str, WindowRecorder]]:
@@ -479,18 +480,36 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         """Before a trainer checkpoint: pause every running episode at its next policy call.
 
         Returns once each episode's in-flight policy call finished, so everything it
-        generated is staged. Tools already running keep running; ``resume_all``
-        re-grades the file and masks the window that spans the pause.
+        generated is staged. Tools already running keep running; ``resume_all`` lets the
+        episodes go on, with their open windows still open.
         """
         live = self._live_recorders()
         await asyncio.gather(*(recorder.suspend() for _, recorder in live))
         return {"suspended": [episode_id for episode_id, _ in live]}
 
     async def resume_all(self) -> dict[str, list[str]]:
-        """After a trainer checkpoint: mask each open window, re-grade, and continue."""
+        """After a trainer checkpoint: let every paused episode continue."""
         live = [(episode_id, recorder) for episode_id, recorder in self._live_recorders() if recorder.suspended]
         await asyncio.gather(*(recorder.resume() for _, recorder in live))
         return {"resumed": [episode_id for episode_id, _ in live]}
+
+    async def end_all(self) -> dict[str, list[str]]:
+        """Before the job's last trainer checkpoint: end every running episode with graded windows.
+
+        Each episode is paused (its in-flight policy call finishes), then stopped like an
+        expired run_timeout (reason ``link_end``): the file is graded, and the open window
+        gets its real reward if the file changed in it. With no change it is the final tail,
+        masked as at every episode end. Returns once the episodes' last windows are emitted.
+        An episode still starting is left paused; the trainer saves it as before, and the
+        next server ends it with a masked ``agent_restarted`` window.
+        """
+        live = self._live_recorders()
+        await asyncio.gather(*(recorder.suspend() for _, recorder in live))
+        ended = [episode_id for episode_id, recorder in live if recorder.end()]
+        tasks = [task for episode_id in ended if (task := self.episodes[episode_id].task) is not None]
+        if tasks:
+            await asyncio.wait(tasks)  # not gather: a dropped request must not cancel the episodes
+        return {"ended": ended}
 
     async def _poll_window(self, request: Request, body: NOOAAgentRunRequest) -> NOOAAgentVerifyResponse:
         """Long-poll: return window ``after + 1`` of the episode, starting the episode if new.
@@ -619,9 +638,14 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             )
             reason, error = run_result.termination_reason, run_result.termination_error
         except _EpisodeTimeoutExceeded as timeout:
-            # keep_reward: the episode budget ran out; the file is graded below like any end.
-            run_result, reason = timeout.result, "run_timeout"
-            error = f"NOOA episode exceeded run_timeout_secs={self.config.run_timeout_secs}s"
+            # keep_reward: the episode budget ran out, or the trainer's job ends (end_all);
+            # the file is graded below like any end.
+            run_result = timeout.result
+            if recorder.ended:
+                reason, error = "link_end", "the trainer job ended the episode at its last checkpoint"
+            else:
+                reason = "run_timeout"
+                error = f"NOOA episode exceeded run_timeout_secs={self.config.run_timeout_secs}s"
         except Exception as failure:  # noqa: BLE001 -- the episode ends; its file is still graded
             run_result = failure.result if isinstance(failure, NOOARunFailure) else None
             transient = _is_transient_infrastructure_error(failure)
@@ -629,7 +653,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             error = f"{type(failure).__name__}: {failure}"
 
         closed = await recorder.close()
-        final: dict[str, Any] = {NOOA_TERMINATION_REASON_KEY: reason, NOOA_TERMINATION_ERROR_KEY: error}
+        # None: NOOA returned its result normally.
+        final: dict[str, Any] = {NOOA_TERMINATION_REASON_KEY: reason or "completed", NOOA_TERMINATION_ERROR_KEY: error}
         if run_result is not None:
             observations = finalize_observation_gaps(
                 run_result.episode.observations, termination_reason=reason, termination_error=error

@@ -109,7 +109,7 @@ async def test_lost_sandbox_masks_only_its_window(tmp_path, monkeypatch) -> None
     marks = [w.model_extra["ng_window"] for w in windows]
     assert marks[0]["masked"] and not marks[1]["masked"]
     assert windows[1].reward == pytest.approx(0.4)  # b (0.9) after a (0.5)
-    assert windows[-1].model_extra[NOOA_TERMINATION_REASON_KEY] is None
+    assert windows[-1].model_extra[NOOA_TERMINATION_REASON_KEY] == "completed"
 
 
 @pytest.mark.asyncio

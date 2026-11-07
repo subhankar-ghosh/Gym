@@ -20,13 +20,14 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 
-from responses_api_agents.nooa_agent.app import _Episode
+from responses_api_agents.nooa_agent.app import NOOA_TERMINATION_REASON_KEY, _Episode
+from responses_api_agents.nooa_agent.tests.test_runner import WaitingAgent
 from responses_api_agents.nooa_agent.tests.test_window_rl import poll, window_agent
 from responses_api_agents.nooa_agent.tests.test_windows import FakeResources, llm_with_windows, rounded, solve
 
 
 @pytest.mark.asyncio
-async def test_resume_masks_the_open_window_and_regrades_the_file() -> None:
+async def test_resume_keeps_the_open_window_and_its_reward() -> None:
     resources = FakeResources({"a": 0.30, "b": 0.50, "c": 0.90})
     llm, recorder, emitted = llm_with_windows(resources, {1: "a", 3: "c"})
     await solve(llm)
@@ -46,15 +47,15 @@ async def test_resume_masks_the_open_window_and_regrades_the_file() -> None:
 
     windows = emitted + closed
     assert [(w.index, w.window.first_turn, w.window.last_turn) for w in windows] == [(1, 0, 0), (2, 1, 1), (3, 2, 2)]
-    # The window spanning the pause is masked; it ends at the re-graded file's value,
-    # so the next window's reward is 0.90 - 0.50.
-    assert rounded([w.window for w in windows]) == [0.5, None, 0.4]
+    # The window spanning the pause is not masked: the file its tools wrote during the
+    # pause closes it with its own reward (0.50 - 0.30).
+    assert rounded([w.window for w in windows]) == [0.5, 0.2, 0.4]
     assert windows[1].window.value == 0.50
     assert windows[1].last_call_id == "response-2"
 
 
 @pytest.mark.asyncio
-async def test_resume_regrades_an_unchanged_file_and_extends_the_episode_timeout() -> None:
+async def test_resume_does_not_regrade_and_extends_the_episode_timeout() -> None:
     resources = FakeResources({"a": 0.30})
     llm, recorder, emitted = llm_with_windows(resources, {1: "a"})
     await solve(llm)
@@ -66,11 +67,65 @@ async def test_resume_regrades_an_unchanged_file_and_extends_the_episode_timeout
         await asyncio.sleep(0.05)
         grades = resources.paths.count("/grade_submission")
         await recorder.resume()
-        assert resources.paths.count("/grade_submission") == grades + 1
+        assert resources.paths.count("/grade_submission") == grades
         assert episode_timeout.when() >= deadline + 0.05
     # Suspending without calls in flight, or resuming twice, is harmless.
     await recorder.resume()
     assert not recorder.suspended
+    await solve(llm)
+    closed = await recorder.close()
+    assert [w.masked for w in emitted + closed] == [False, True]  # window 1, then the masked tail
+
+
+@pytest.mark.asyncio
+async def test_end_all_grades_the_open_window_with_its_reward() -> None:
+    """The job's last checkpoint: a file change in the open window is graded and trained."""
+    agent = window_agent("WaitingAgent", FakeResources({"a": 0.5}), {1: "a"}, run_timeout_secs=600)
+    WaitingAgent.ready = asyncio.Event()
+    try:
+        polled = asyncio.create_task(poll(agent, "ending"))
+        await asyncio.wait_for(WaitingAgent.ready.wait(), 5)
+        assert await asyncio.wait_for(agent.end_all(), 5) == {"ended": ["ending"]}
+        result = await asyncio.wait_for(polled, 5)
+    finally:
+        WaitingAgent.ready = None
+    window = result.model_extra["ng_window"]
+    assert (window["final"], window["masked"], window["last_call_id"]) == (True, False, "response-1")
+    assert result.reward == pytest.approx(0.7)
+    assert result.model_extra[NOOA_TERMINATION_REASON_KEY] == "link_end"
+    assert await agent.resume_all() == {"resumed": []}
+
+
+@pytest.mark.asyncio
+async def test_end_all_without_a_file_change_ends_with_the_masked_tail() -> None:
+    agent = window_agent("WaitingAgent", FakeResources({"a": 0.5}), {}, run_timeout_secs=600)
+    WaitingAgent.ready = asyncio.Event()
+    try:
+        polled = asyncio.create_task(poll(agent, "idle"))
+        await asyncio.wait_for(WaitingAgent.ready.wait(), 5)
+        await asyncio.wait_for(agent.end_all(), 5)
+        result = await asyncio.wait_for(polled, 5)
+    finally:
+        WaitingAgent.ready = None
+    window = result.model_extra["ng_window"]
+    assert (window["index"], window["final"], window["masked"]) == (1, True, True)
+    assert result.model_extra[NOOA_TERMINATION_REASON_KEY] == "link_end"
+
+
+@pytest.mark.asyncio
+async def test_an_ended_episode_stays_held_and_a_starting_one_is_not_ended() -> None:
+    resources = FakeResources({"a": 0.30})
+    llm, recorder, _ = llm_with_windows(resources, {})
+    assert recorder.end() is False  # no episode timeout yet: still starting
+    await solve(llm)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(60) as episode_timeout:
+            recorder.episode_timeout = episode_timeout
+            await recorder.suspend()
+            assert recorder.end() is True
+            await recorder.resume()
+            assert recorder.suspended
+            await asyncio.sleep(5)
 
 
 @pytest.mark.asyncio

@@ -15,10 +15,16 @@
 """Window rewards for window-level RL.
 
 A window is the policy calls between two changes of the submission file. Its reward is
-the change in file value, so an episode's rewards add up to value(final file) - NO_CREDIT.
+the change in file value, so an episode's rewards add up to value(final file) - value(file at
+the start), the start being the file before the first policy call (NOOA's copy of the sample
+submission, or no file: NO_CREDIT).
 
-``Grade``, ``Window``, ``file_value`` and ``WindowCutter`` are a verbatim port of the
-reference ``window_reward.py``; keep them in sync. A turn here is one policy call.
+The final tail (the calls after the last file change) is masked, not trained: it changed
+nothing, so it has no reward of its own. A cheat attempt in it still gets CHEAT_PENALTY.
+
+``Grade``, ``Window``, ``file_value`` and ``WindowCutter`` are ported from the reference
+``window_reward.py``; here they also seed the start file, mask the final tail, flag infra
+faults and keep each window's grade. A turn here is one policy call.
 """
 
 from __future__ import annotations
@@ -57,8 +63,9 @@ class Window:
     first_turn: int
     last_turn: int
     value: float | None  # value of the file at window end; None if unknown
-    reward: float | None  # None means masked (infrastructure failure)
+    reward: float | None  # None means masked (infrastructure failure, or the final tail)
     cheat_attempt: bool = False
+    grade: Grade | None = None  # the grade of the file that closed the window; None if not graded
 
 
 def file_value(grade: Grade) -> float | None:
@@ -92,12 +99,21 @@ class WindowCutter:
         """Mask the open window: infrastructure (e.g. a lost shell sandbox) cut into its work."""
         self.infra = True
 
-    def _close(self, last_turn: int, value: float | None, reward: float | None) -> Window:
+    def seed(self, file_hash: str | None, grade: Callable[[], Grade]) -> None:
+        """Start from the file present before the first turn; `grade` is only called if there is one.
+
+        Its value is what the first window's reward is measured from, so a file that exists
+        from the start (NOOA's fallback copy of the sample submission) closes no window.
+        """
+        self.file_hash = file_hash
+        self.value = file_value(grade()) if file_hash is not None else NO_CREDIT
+
+    def _close(self, last_turn: int, value: float | None, reward: float | None, grade: Grade | None = None) -> Window:
         if self.cheat_attempt:
             reward = CHEAT_PENALTY
         elif self.tainted or self.infra:
             reward = None
-        window = Window(self.first_turn, last_turn, value, reward, self.cheat_attempt)
+        window = Window(self.first_turn, last_turn, value, reward, self.cheat_attempt, grade)
         self.tainted = self.tainted or self.cheat_attempt
         self.value, self.first_turn, self.cheat_attempt, self.infra = value, last_turn + 1, False, False
         return window
@@ -106,16 +122,17 @@ class WindowCutter:
         """Close a window if the file changed. `grade` is only called then."""
         if file_hash == self.file_hash:
             return None
-        value = file_value(grade()) if file_hash is not None else NO_CREDIT
+        graded = grade() if file_hash is not None else None
+        value = file_value(graded) if graded is not None else NO_CREDIT
         reward = None if value is None or self.value is None else value - self.value
         self.file_hash = file_hash
-        return self._close(turn, value, reward)
+        return self._close(turn, value, reward, graded)
 
     def finish(self, last_turn: int) -> Window | None:
-        """Close the turns after the last file change; the file is unchanged, so reward 0."""
+        """Close the turns after the last file change: masked (not trained), unless a cheat attempt."""
         if last_turn < self.first_turn:
             return None
-        return self._close(last_turn, self.value, None if self.value is None else 0.0)
+        return self._close(last_turn, self.value, None)
 
 
 @dataclass(slots=True)
@@ -134,6 +151,7 @@ class ClosedWindow:
         return self.window.reward is None
 
     def to_json(self, segment: int = 0) -> dict:
+        grade = self.window.grade
         return {
             "index": self.index,
             "first_call_id": self.first_call_id,
@@ -147,6 +165,11 @@ class ClosedWindow:
             "cheat": self.window.cheat_attempt,
             "final": self.final,
             "segment": segment,
+            # The grade of the file that closed the window (None: not graded, e.g. the final
+            # tail): the raw q before MIN_Q/MAX_Q, so values can be audited and re-capped.
+            "q": None if grade is None or grade.q is None or not math.isfinite(grade.q) else grade.q,
+            "grade_status": None if grade is None else grade.status,
+            "grade_reason": None if grade is None else grade.reason,
         }
 
 
@@ -162,8 +185,8 @@ class WindowRecorder:
 
     ``suspend()``/``resume()`` bracket a trainer checkpoint: policy calls run inside
     ``calling()``, so a suspend waits for the in-flight call and holds the next one.
-    ``resume()`` masks the open window and re-grades the file, so the next window's
-    reward starts from the file as it is after the pause.
+    The open window stays open across the pause: the agent, its history and its file are
+    the same after it. ``end()`` (the job's last checkpoint) stops the episode instead.
     """
 
     def __init__(
@@ -193,9 +216,11 @@ class WindowRecorder:
         # The episode's asyncio.timeout, pushed back by the time spent suspended.
         self.episode_timeout: asyncio.Timeout | None = None
         self._settle_hooks: list[Callable[[bool], None]] = []
+        self._seeded = False
+        self.ended = False  # end() stopped the episode
 
     def add_settle_hook(self, hook: Callable[[bool], None]) -> None:
-        """Run as ``hook(final)`` at the start of ``resume()`` (False) and ``close()`` (True).
+        """Run as ``hook(final)`` at the start of ``close()`` (True).
 
         The LLM records its open turn's call there (see ``gym_llm.StrictChain``).
         """
@@ -215,7 +240,14 @@ class WindowRecorder:
             self._on_turn()
 
     async def before_call(self) -> None:
-        if self.responses and (window := await self._check(len(self.responses) - 1)) is not None:
+        if not self.responses:
+            if not self._seeded:
+                # The file before the first policy call (NOOA's fallback copy of the sample).
+                self._seeded = True
+                file_hash, grade = await self._observe()
+                self.cutter.seed(file_hash, lambda: grade)
+            return
+        if (window := await self._check(len(self.responses) - 1)) is not None:
             self._held.append(window)
 
     @asynccontextmanager
@@ -240,26 +272,34 @@ class WindowRecorder:
         await self._idle.wait()
 
     async def resume(self) -> None:
-        """Mask the open window, re-grade the file, and let policy calls run again."""
-        if self._suspended_at is None:
+        """Let policy calls run again; the episode timeout is pushed back by the pause.
+
+        The open window is not cut: the same process, history and file go on, so a change
+        made by tools that ran during the pause is still the window's own work. A save runs
+        no train step, so the pause does not make its tokens staler; the trainer's token
+        staleness limit still applies to them as to any window.
+        """
+        if self._suspended_at is None or self.ended:  # an ended episode stays held until it stops
             return
         paused, self._suspended_at = time.monotonic() - self._suspended_at, None
-        for hook in self._settle_hooks:
-            hook(False)
-        file_hash, grade = await self._observe(regrade=True)
-        value = NO_CREDIT if file_hash is None else (None if grade is None else file_value(grade))
-        cutter = self.cutter
-        last_turn = len(self.responses) - 1
-        if last_turn >= cutter.first_turn:
-            # The open window spans the pause: no reward, and the next window's
-            # reward is measured from the re-graded file.
-            self._held.append(self._add(cutter._close(last_turn, value, None)))
-        else:
-            cutter.value = value
-        cutter.file_hash = file_hash
         if self.episode_timeout is not None and (when := self.episode_timeout.when()) is not None:
             self.episode_timeout.reschedule(when + paused)
         self._resumed.set()
+
+    def end(self) -> bool:
+        """Stop the episode now, as if its run_timeout expired; ``close()`` then grades the file.
+
+        For the job's last trainer checkpoint, after ``suspend()``. False if the episode
+        cannot be stopped this way (it is still starting, or already ending).
+        """
+        if self.episode_timeout is None:
+            return False
+        try:
+            self.episode_timeout.reschedule(asyncio.get_running_loop().time())
+        except RuntimeError:  # the timeout block already exited
+            return False
+        self.ended = True
+        return True
 
     async def close(self) -> list[ClosedWindow]:
         """Grade the current file and close the open window(s); the caller emits them."""
@@ -300,15 +340,14 @@ class WindowRecorder:
         await raise_for_status(response)
         return await get_response_json(response)
 
-    async def _observe(self, regrade: bool = False) -> tuple[str | None, Grade | None]:
+    async def _observe(self) -> tuple[str | None, Grade | None]:
         """Current file hash, plus its grade when it differs from the last window's file.
 
         ``WindowCutter.after_turn`` only reads the grade when the hash changed to a file.
-        ``regrade`` grades any existing file, changed or not.
         """
         try:
             file_hash = (await self._post("/submission_hash"))["hash"]
-            if file_hash is None or (file_hash == self.cutter.file_hash and not regrade):
+            if file_hash is None or file_hash == self.cutter.file_hash:
                 return file_hash, None
             graded = await self._post("/grade_submission")
             # The graded copy's hash wins: the file may have changed after /submission_hash.
