@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from typing import Any
 
 import aiohttp
@@ -26,6 +27,9 @@ from responses_api_agents.nooa_agent.windows import WindowRecorder
 
 LOGGER = logging.getLogger(__name__)
 FATAL_EVENTS = ("sandbox_fatal", "s3_preflight_failed")
+# A broker streaming large data tars can stop accepting for minutes; every episode on the node
+# then failed its poll every few seconds. After a failure, wait longer (jittered) up to this.
+POLL_BACKOFF_MAX_SECS = 30.0
 
 
 class OsbMonitor:
@@ -72,17 +76,24 @@ class OsbMonitor:
                 self.fatal = self.fatal or f"{kind}: {event.get('evidence')}"
                 self.stop.set()
 
-    async def poll(self) -> None:
+    async def poll(self) -> bool:
         """New events since the last poll; a broker that does not answer is only logged."""
         try:
             self.handle((await self._post("events", 30))["events"])
+            return True
         except Exception as error:  # noqa: BLE001
             LOGGER.warning("broker events unavailable: %s: %s", type(error).__name__, error)
+            return False
 
     async def watch(self, interval: float) -> None:
+        delay = interval
         while not self.stop.is_set():
-            await self.poll()
-            await asyncio.sleep(interval)
+            if await self.poll():
+                delay = interval
+                await asyncio.sleep(interval)
+            else:
+                delay = min(POLL_BACKOFF_MAX_SECS, delay * 2)
+                await asyncio.sleep(random.uniform(delay / 2, delay))
 
     async def finalize(self, timeout: float) -> None:
         """After the worker stopped: final push and mirror (if the worker did not close its

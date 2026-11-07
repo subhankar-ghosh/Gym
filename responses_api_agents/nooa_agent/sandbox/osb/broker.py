@@ -80,6 +80,10 @@ SANDBOX_FILES = (
     "vendor/scripts/shared/kaggle_task_roles.py",
 )
 VALIDATOR_ALIAS = "/home/validate_submission.sh"  # the path NOOA's prompt names
+# Listen queue of both sockets (aiohttp's default is 128). The control socket gets a new
+# connection per episode every few seconds; while the event loop streams a large data tar it
+# accepts late, and 128 queued connects made the rest fail with EAGAIN.
+SOCKET_BACKLOG = 1024
 AGENT_PYTHON = "/opt/conda/envs/agent/bin/python"
 LANDLOCK = f"{AGENT_PYTHON} -I {SANDBOX_DIR}/landlock_exec.py"
 TORCH_STAGED = "/opt/nooa-torch-cache"  # pre-staged weights, root-owned, read-only
@@ -646,7 +650,7 @@ async def serve(args: argparse.Namespace) -> None:
         await runner.setup()
         Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         Path(path).unlink(missing_ok=True)
-        await web.UnixSite(runner, path).start()
+        await web.UnixSite(runner, path, backlog=SOCKET_BACKLOG).start()
         sites.append(runner)
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):

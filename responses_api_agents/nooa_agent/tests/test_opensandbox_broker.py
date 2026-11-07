@@ -212,3 +212,42 @@ def test_dead_watcher_without_evidence_is_infrastructure_not_a_cheat(tmp_path) -
     task.token_canary = "nooacanaryabc"
     task.check("exec", "cat x", "nooacanaryabc", "0 up")
     assert b.events[str(root)][-1]["event"] == "s3_tripwire"
+
+
+@pytest.mark.asyncio
+async def test_control_socket_queues_a_burst_while_the_loop_is_busy(tmp_path, monkeypatch) -> None:
+    """One poll per episode every few seconds: while the broker's loop is busy (streaming a
+    data tar) it cannot accept, and with aiohttp's default backlog of 128 connect() failed
+    with EAGAIN. 300 connects made without yielding to the loop must all be queued."""
+    import asyncio
+    import socket
+
+    runs, stage = tmp_path / "runs", tmp_path / "stage"
+    runs.mkdir()
+    stage.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    sockets = tmp_path / "s"
+    args = argparse.Namespace(runs_root=str(runs), data_root=str(stage), torch_cache=None,
+                              socket=str(sockets / "agent.sock"), control_socket=str(sockets / "control.sock"))
+    server = asyncio.create_task(broker.serve(args))
+    try:
+        for _ in range(200):
+            if (sockets / "control.sock").exists():
+                break
+            await asyncio.sleep(0.01)
+        clients, failed = [], 0
+        for _ in range(300):  # no await: the loop cannot accept meanwhile
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.setblocking(False)
+            try:
+                client.connect(str(sockets / "control.sock"))
+            except BlockingIOError:
+                failed += 1
+            clients.append(client)
+        for client in clients:
+            client.close()
+        assert failed == 0
+    finally:
+        server.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await server
