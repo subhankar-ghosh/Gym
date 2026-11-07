@@ -208,7 +208,8 @@ class RemoteGpuShell:
     process polling, or CPU models. Use ``self.shell`` for those operations.
     Write the script with ``self.shell.write_file`` and inspect it locally first,
     then execute only the CUDA compute here. Never set ``CUDA_VISIBLE_DEVICES``
-    and never silently fall back to CPU inside a GPU request.
+    and never silently fall back to CPU inside a GPU request. The command starts in
+    the task's working directory (there is no ``/task``) and has no internet access.
     """
 
     def __init__(self, cwd: str | Path, max_queue_wait_secs: float = 0.0) -> None:

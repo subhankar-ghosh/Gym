@@ -368,7 +368,7 @@ original_build_task = adapter.build_task
 
 def build_sandbox_task(*args: object, **kwargs: object) -> str:
     task = original_build_task(*args, **kwargs)
-    task = rewrite_workspace_paths(task, working_dir)
+    task = rewrite_workspace_paths(task, working_dir, gpu=GPU_ENABLED)
     task = rewrite_validation_instructions(task, str(VALIDATION_SCRIPT))
     if GPU_ENABLED:
         from split_prompt import rewrite_split_execution_instructions
