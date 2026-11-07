@@ -99,7 +99,7 @@ def grade(submission: Path, private: Path) -> Grade:
 
 NO_CREDIT = -0.2
 MIN_Q = 0.05
-MAX_Q = 1.25
+MAX_Q = 3.0  # same as responses_api_agents/nooa_agent/windows.py
 
 
 def file_value(grade: Grade) -> float | None:

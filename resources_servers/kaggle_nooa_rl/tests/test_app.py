@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 
 from nemo_gym.server_utils import ServerClient
 from resources_servers.kaggle_nooa_rl.app import KaggleNOOARLConfig, KaggleNOOARLResourcesServer
-from resources_servers.kaggle_nooa_rl.grade import Grade, grade
+from resources_servers.kaggle_nooa_rl.grade import Grade, file_value, grade
 
 
 IDS = [f"r{i}" for i in range(100)]
@@ -189,3 +189,8 @@ def test_grader_never_follows_planted_links(tmp_path: Path, private_root: Path, 
     assert client.post("/submission_hash", cookies=seeded.cookies).json() == {"hash": None}
     graded = client.post("/grade_submission", cookies=seeded.cookies).json()
     assert (graded["hash"], graded["status"]) == (None, "no_credit")
+
+
+def test_episode_value_cap_matches_the_window_cap() -> None:
+    assert file_value(Grade("credit", 2.5)) == 2.5
+    assert file_value(Grade("credit", 7.0)) == 3.0

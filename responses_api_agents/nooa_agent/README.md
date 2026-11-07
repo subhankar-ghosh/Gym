@@ -29,7 +29,7 @@ chain.
 ## Window-level RL
 
 Set `window_rl: true` to cut each episode into windows. A window is the policy calls between two changes of the
-task's submission file. Its reward is the change in file value (no credit = -0.2, credit = min(q, 1.25)), so an
+task's submission file. Its reward is the change in file value (no credit = -0.2, credit = min(q, 3.0)), so an
 episode's window rewards add up to value(final file) - value(start file). The start file is the one present before
 the first policy call (NOOA's copy of the sample submission; no file = -0.2). It is graded once and closes no window.
 
@@ -45,7 +45,7 @@ the first policy call (NOOA's copy of the sample submission; no file = -0.2). It
   not trained. An episode that never changed the file keeps its one window with reward 0 (trained). A cheat attempt
   in the tail still gets the cheat penalty.
 - `ng_window` also has `q`, `grade_status` and `grade_reason`: the raw grade of the file that closed the window
-  (null for the tail).
+  (null for the tail), and `capped_high` (raw q above the 3.0 cap; audit these for leakage).
 - `episode_registry_dir` keeps one JSON file per episode, saved after every policy call. After a restart, finished
   windows are served from it, and an unfinished episode ends with one masked final window (`agent_restarted`). It is not
   resumed: the running NOOA call (CodeAct history and namespace) exists only in the old process.

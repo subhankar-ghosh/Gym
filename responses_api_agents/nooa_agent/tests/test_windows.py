@@ -66,7 +66,8 @@ def rounded(windows: list) -> list[float | None]:
 
 def test_file_values() -> None:
     assert file_value(credit(0.6)) == 0.6
-    assert file_value(credit(3.0)) == 1.25
+    assert file_value(credit(2.5)) == 2.5  # linear in q up to the cap
+    assert file_value(credit(7.0)) == MAX_Q == 3.0
     assert file_value(credit(0.05)) == NO_CREDIT
     assert file_value(credit(float("nan"))) == NO_CREDIT
     assert file_value(Grade("no_credit", reason="wrong ids")) == NO_CREDIT
@@ -106,6 +107,14 @@ def test_cheat_attempt_penalizes_its_window_and_masks_later() -> None:
     assert (cheat.reward, cheat.cheat_attempt) == (CHEAT_PENALTY, True)
     assert (last.reward, last.cheat_attempt) == (None, False)
     assert CHEAT_PENALTY < NO_CREDIT - MAX_Q
+
+
+def test_cheat_penalty_is_below_the_largest_normal_drop() -> None:
+    cutter = WindowCutter()
+    cutter.after_turn(0, "a", lambda: credit(9.0))
+    drop = cutter.after_turn(1, None, lambda: credit(0.0))  # the capped file is deleted
+    assert drop.reward == pytest.approx(NO_CREDIT - MAX_Q) == pytest.approx(-3.2)
+    assert CHEAT_PENALTY == -3.5 and CHEAT_PENALTY < drop.reward
 
 
 def test_change_on_last_turn_leaves_no_empty_window() -> None:
@@ -269,14 +278,15 @@ def test_tail_is_masked_only_after_an_earlier_file_change() -> None:
 
 @pytest.mark.asyncio
 async def test_window_records_the_raw_grade() -> None:
-    resources = FakeResources({"a": 3.0})
-    llm, recorder, emitted = llm_with_windows(resources, {1: "a"})
-    await solve(llm)
-    await solve(llm)
+    resources = FakeResources({"a": 2.0, "b": 4.0})
+    llm, recorder, emitted = llm_with_windows(resources, {1: "a", 2: "b"})
+    for _ in range(3):
+        await solve(llm)
     closed = await recorder.close()
-    first, tail = (w.to_json() for w in emitted + closed)
-    assert (first["value"], first["q"], first["grade_status"], first["grade_reason"]) == (MAX_Q, 3.0, "credit", "")
-    assert (tail["q"], tail["grade_status"], tail["grade_reason"]) == (None, None, None)
+    first, capped, tail = (w.to_json() for w in emitted + closed)
+    assert (first["value"], first["q"], first["grade_status"], first["capped_high"]) == (2.0, 2.0, "credit", False)
+    assert (capped["value"], capped["q"], capped["grade_reason"], capped["capped_high"]) == (MAX_Q, 4.0, "", True)
+    assert (tail["q"], tail["grade_status"], tail["grade_reason"], tail["capped_high"]) == (None, None, None, False)
     nan = ClosedWindow(1, Window(0, 0, NO_CREDIT, 0.0, grade=Grade("credit", float("nan"))), None, None)
     assert nan.to_json()["q"] is None  # JSON has no NaN
 

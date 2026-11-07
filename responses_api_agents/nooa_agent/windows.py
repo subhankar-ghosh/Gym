@@ -47,8 +47,9 @@ LOGGER = logging.getLogger(__name__)
 
 NO_CREDIT = -0.2
 MIN_Q = 0.05
-MAX_Q = 1.25
-CHEAT_PENALTY = -1.5  # below every normal window reward (MAX_Q -> NO_CREDIT is -1.45)
+MAX_Q = 3.0  # value is linear in q up to here; only real outliers (or leaks) hit it
+# Below every normal window reward: the lowest is NO_CREDIT - MAX_Q = -3.2 (MAX_Q -> no credit).
+CHEAT_PENALTY = -3.5
 # File hash used when the resources server cannot report one; the window is masked.
 HASH_UNAVAILABLE = "<unavailable>"
 
@@ -178,6 +179,8 @@ class ClosedWindow:
             "q": None if grade is None or grade.q is None or not math.isfinite(grade.q) else grade.q,
             "grade_status": None if grade is None else grade.status,
             "grade_reason": None if grade is None else grade.reason,
+            # Raw q above MAX_Q: the value was capped (audit for leakage).
+            "capped_high": grade is not None and grade.q is not None and math.isfinite(grade.q) and grade.q > MAX_Q,
         }
 
 
