@@ -37,7 +37,30 @@ class UnsupportedMetric(Exception):
     pass
 
 
+CURRENCY = re.compile(r"^\$[\d,]+(\.\d+)?$")
+BOOLEAN = [
+    ("true", "false"),
+    ("yes", "no"),
+    ("y", "n"),
+    ("sim", "não"),
+    ("sim", "nao"),
+    ("si", "no"),
+    ("sí", "no"),
+    (">50k", "<=50k"),
+    ("s", "b"),
+    ("rich", "poor"),
+]  # (positive, negative)
+MISSING = {"", "na", "nan", "null", "none"}  # truth rows with these values are not scored
+
+
+def labelled(column: pd.Series) -> np.ndarray:
+    return (~column.astype(str).str.strip().str.lower().isin(MISSING)).to_numpy()
+
+
 def as_float(column: pd.Series) -> np.ndarray:
+    text = column.astype(str).str.strip()
+    if text.str.match(CURRENCY).all():  # "$1,234.5"
+        column = text.str.replace(r"[$,]", "", regex=True)
     values = pd.to_numeric(column, errors="raise").to_numpy(dtype=float)
     if not np.isfinite(values).all():
         raise ValueError("non-finite prediction")
@@ -50,17 +73,58 @@ def as_label(column: pd.Series) -> np.ndarray:
     if numeric.notna().all():
         return np.array([repr(float(v)) for v in numeric])
     text = column.astype(str).str.strip()
-    if set(text.str.lower()) <= {"true", "false"}:  # TRUE/True/true all mean 1.0
-        return np.where(text.str.lower() == "true", repr(1.0), repr(0.0))
+    lower = text.str.lower()
+    for pos, neg in BOOLEAN:  # TRUE/True/yes/sim all mean 1.0
+        if set(lower) <= {pos, neg}:
+            return np.where(lower == pos, repr(1.0), repr(0.0))
     return text.to_numpy()
 
 
-def _binary_pos(truth: np.ndarray) -> str | None:
+def label_pair(truth: pd.Series, pred: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """Truth and predicted labels spelled one way: numbers as "1.0" ("1" == "1.0"; whole numbers
+    stay numeric so classes keep their order), and a boolean pair in the truth (yes/no,
+    TRUE/FALSE, ...) as 1.0/0.0 on both sides. The truth alone picks the pair, so a constant
+    "no" means the same thing in the truth and in the prediction."""
+    t, p = truth.astype(str).str.strip(), pred.astype(str).str.strip()
+    tn, pn = pd.to_numeric(t, errors="coerce"), pd.to_numeric(p, errors="coerce")
+    if tn.notna().all() and pn.notna().all():
+        tf, pf = tn.to_numpy(dtype=float), pn.to_numpy(dtype=float)
+        if (tf % 1 == 0).all() and (pf % 1 == 0).all():  # finite whole numbers
+            return tf, pf
+    t = t.where(tn.isna(), tn.astype(float).astype(str))
+    p = p.where(pn.isna(), pn.astype(float).astype(str))
+    for pos, neg in BOOLEAN:
+        if set(t.str.lower()) <= {pos, neg}:
+            spelled = {pos: repr(1.0), neg: repr(0.0)}
+            t, p = (s.str.lower().map(spelled).fillna(s) for s in (t, p))
+            break
+    return t.to_numpy(), p.to_numpy()
+
+
+def _binary_pos(truth: np.ndarray):
     values = set(truth)
-    for pos in (repr(1.0), "1", "True", "true", "yes", "Yes"):
+    for pos in (1.0, repr(1.0), "1", "True", "true", "yes", "Yes"):
         if pos in values and len(values) <= 2:
             return pos
     return None
+
+
+def _probability(t: pd.Series, p: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """(truth is positive, predicted probability of the positive class) over labelled rows.
+    Hard labels spelled like the truth ("Yes"/"No") count as probabilities 1/0."""
+    keep = labelled(t)
+    t, p = t[keep], p[keep]
+    labels, preds = label_pair(t, p)
+    pos = _binary_pos(labels)
+    if pos is None:
+        raise UnsupportedMetric("needs a binary target per column")
+    try:
+        scores = as_float(p)
+    except ValueError:
+        if not set(preds) <= set(labels):
+            raise
+        scores = (preds == pos).astype(float)
+    return labels == pos, scores
 
 
 def _f1_like(fn, t: np.ndarray, p: np.ndarray, average: str | None) -> float:
@@ -101,9 +165,14 @@ def _best_error_k(actual: list[str], predicted: list[str], k: int) -> float:
 
 
 def _items(value: str) -> list[str]:
-    """A ranked list: a JSON list ('["a", "b"]') or space-separated items."""
+    """A ranked list: a JSON list ('["a", "b"]'), a bracketed list ("[1 2]") or space-separated items."""
     value = str(value).strip()
-    return [str(x) for x in json.loads(value)] if value.startswith("[") else value.split()
+    if value.startswith("["):
+        try:
+            return [str(x) for x in json.loads(value)]
+        except ValueError:
+            return [x.strip("'\"") for x in value.strip("[]").replace(",", " ").split()]
+    return value.split()
 
 
 def _rank_metric(fn, t: pd.Series, p: pd.Series, k: int | None = None) -> float:
@@ -166,8 +235,27 @@ def _rmspe(t: np.ndarray, p: np.ndarray) -> float:
 
 
 def _pixels(rle: str) -> np.ndarray:
-    runs = np.array(str(rle).split(), dtype=np.int64).reshape(-1, 2)
+    runs = np.array(str(rle).split(), dtype=float).astype(np.int64).reshape(-1, 2)  # "12.0 3" too
     return np.concatenate([np.arange(s, s + n) for s, n in runs]) if len(runs) else runs[:, 0]
+
+
+def _value_runs(rle: str) -> np.ndarray:
+    """Pixels set to 1 in a full-image run-length code of "value count" pairs ("0 5 1 3 0 2")."""
+    runs = np.array(str(rle).split(), dtype=float).reshape(-1, 2)
+    ends = np.cumsum(runs[:, 1]).astype(np.int64)
+    starts = ends - runs[:, 1].astype(np.int64)
+    on = [np.arange(s, e) for v, s, e in zip(runs[:, 0], starts, ends) if v > 0.5]
+    return np.concatenate(on) if on else np.array([], dtype=np.int64)
+
+
+def _dice_value_runs(t: pd.Series, p: pd.Series) -> float:
+    """Mean per-row dice of "value count" run-length masks, empty vs empty = 1."""
+    scores = []
+    for x, y in zip(t, p):
+        a, b = _value_runs(x), _value_runs(y)
+        both = len(a) + len(b)
+        scores.append(2 * len(np.intersect1d(a, b)) / both if both else 1.0)
+    return float(np.mean(scores))
 
 
 def _dice(t: pd.Series, p: pd.Series) -> float:
@@ -256,20 +344,61 @@ def _cosine(truth: pd.DataFrame, pred: pd.DataFrame, targets: list[str]) -> floa
     return float(np.mean(sims))
 
 
+GROUP_COLUMN = "_group"  # private answers column: the query each row belongs to (grouped NDCG)
+
+
+def _ndcg_grouped(truth: pd.DataFrame, pred: pd.DataFrame, targets: list[str], k: int = 10) -> float:
+    """Mean NDCG@10 per query of a per-row relevance score; ties count as random order.
+    Queries with one row or no relevant row are skipped."""
+    t, p = as_float(truth[targets[0]]), as_float(pred[targets[0]])
+    scores = [
+        skm.ndcg_score([t[rows]], [p[rows]], k=k)
+        for rows in truth.groupby(GROUP_COLUMN).indices.values()
+        if len(rows) > 1 and t[rows].max() > 0
+    ]
+    return float(np.mean(scores))
+
+
+def _observed(truth: pd.DataFrame, targets: list[str]) -> np.ndarray:
+    """Interval/quantile answers repeat the observed value in every target column."""
+    y = as_float(truth[targets[0]])
+    if any((as_float(truth[c]) != y).any() for c in targets):
+        raise ValueError("answers must repeat the observed value in every target column")
+    return y
+
+
+def _crps_quantile(truth: pd.DataFrame, pred: pd.DataFrame, targets: list[str]) -> float:
+    """CRPS approximated by twice the mean pinball loss; column names are the quantile levels."""
+    y = _observed(truth, targets)
+    losses = [
+        np.mean(np.maximum(float(c) * (y - q), (float(c) - 1) * (y - q)))
+        for c, q in ((c, as_float(pred[c])) for c in targets)
+    ]
+    return float(2 * np.mean(losses))
+
+
+def _winkler(truth: pd.DataFrame, pred: pd.DataFrame, targets: list[str], alpha: float = 0.1) -> float:
+    """Mean Winkler score of a (1 - alpha) prediction interval from two bound columns."""
+    y = _observed(truth, targets)
+    a, b = as_float(pred[targets[0]]), as_float(pred[targets[1]])
+    lo, hi = np.minimum(a, b), np.maximum(a, b)
+    return float(np.mean(hi - lo + 2 / alpha * (np.maximum(lo - y, 0) + np.maximum(y - hi, 0))))
+
+
 def _per_column(fn, truth: pd.DataFrame, pred: pd.DataFrame, targets: list[str]) -> float:
     return float(np.mean([fn(truth[c], pred[c]) for c in targets]))
 
 
 def _num(fn):
     def scored(t: pd.Series, p: pd.Series) -> float:
-        keep = (t.astype(str).str.strip() != "").to_numpy()
+        keep = labelled(t)
         return fn(as_float(t[keep]), as_float(p[keep]))
 
     return scored
 
 
 def _lab(fn):
-    return lambda t, p: fn(as_label(t), as_label(p))
+    return lambda t, p: fn(*label_pair(t, p))
 
 
 def _rmsle(t: np.ndarray, p: np.ndarray) -> float:
@@ -290,19 +419,11 @@ def _smape(t: np.ndarray, p: np.ndarray) -> float:
 
 
 def _auc(t: pd.Series, p: pd.Series) -> float:
-    labels, scores = as_label(t), as_float(p)
-    pos = _binary_pos(labels)
-    if pos is None:
-        raise UnsupportedMetric("roc_auc needs a binary 0/1 target per column")
-    return skm.roc_auc_score(labels == pos, scores)
+    return skm.roc_auc_score(*_probability(t, p))
 
 
 def _ap(t: pd.Series, p: pd.Series) -> float:
-    labels, scores = as_label(t), as_float(p)
-    pos = _binary_pos(labels)
-    if pos is None:
-        raise UnsupportedMetric("average_precision needs a binary target")
-    return skm.average_precision_score(labels == pos, scores)
+    return skm.average_precision_score(*_probability(t, p))
 
 
 def _corr(method: str):
@@ -317,16 +438,12 @@ def _corr(method: str):
 
 
 def _log_loss(truth: pd.DataFrame, pred: pd.DataFrame, targets: list[str]) -> float:
-    probs = np.clip(np.column_stack([as_float(pred[c]) for c in targets]), 1e-15, 1 - 1e-15)
     if len(targets) == 1:  # one column: probability of the positive class
-        labels = as_label(truth[targets[0]])
-        pos = _binary_pos(labels)
-        if pos is None:
-            raise UnsupportedMetric("single-column log_loss needs a binary target")
-        y = (labels == pos).astype(float)
-        p = probs[:, 0]
+        y, p = _probability(truth[targets[0]], pred[targets[0]])
+        p = np.clip(p, 1e-15, 1 - 1e-15)
         return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
-    onehot = np.column_stack([as_float(truth[c]) for c in targets])
+    probs = np.clip(np.column_stack([as_float(pred[c]) for c in targets]), 1e-15, 1 - 1e-15)
+    onehot = np.column_stack([as_label(truth[c]).astype(float) for c in targets])  # 1/0 or True/False
     probs = probs / probs.sum(axis=1, keepdims=True)
     return float(-np.mean(np.sum(onehot * np.log(probs), axis=1)))
 
@@ -367,6 +484,7 @@ LABEL = {
     "normalized_gini": _num(lambda t, p: _gini(t, p) / _gini(t, t)),
     "levenshtein_mean": _levenshtein_mean,
     "dice": _dice,
+    "dice_value_runs": _dice_value_runs,
     "bleu": _bleu,
     "accuracy_multiple_correct": _accuracy_multiple,
     "precision_at_k": lambda t, p: _rank_metric(_precision_k, t, p),
@@ -378,6 +496,9 @@ MATRIX = {
     "cross_entropy": _log_loss,
     "haversine": _haversine,
     "cosine_similarity": _cosine,
+    "ndcg_grouped": _ndcg_grouped,
+    "crps_quantile": _crps_quantile,
+    "winkler": _winkler,
 }
 SUPPORTED = set(LABEL) | set(MATRIX)
 

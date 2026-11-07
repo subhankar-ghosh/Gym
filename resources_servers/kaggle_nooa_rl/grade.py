@@ -41,7 +41,8 @@ class Grade:
     reason: str = ""
 
 
-MAX_BYTES_FACTOR = 4  # a submission may be at most 4x the answers file (+10 MB)
+MAX_BYTES_FACTOR = 4  # a submission may be at most 4x the answers file (+10 MB),
+MAX_CELL_BYTES = 32  # or 32 bytes per answers cell (full-precision probabilities vs 0/1 answers)
 
 
 def read_submission(path: Path) -> pd.DataFrame:
@@ -53,7 +54,8 @@ def raw_score(submission: Path, private: Path) -> tuple[float | None, str]:
     meta = json.loads((private / "meta.json").read_text())
     answers = read_submission(private / "answers.csv")
     id_col, targets = meta["id_column"], list(meta["targets"])
-    limit = MAX_BYTES_FACTOR * (private / "answers.csv").stat().st_size + (10 << 20)
+    size = (private / "answers.csv").stat().st_size
+    limit = max(MAX_BYTES_FACTOR * size, MAX_CELL_BYTES * answers.size) + (10 << 20)
     if not submission.is_file():
         return None, "no submission file"
     if submission.stat().st_size > limit:
