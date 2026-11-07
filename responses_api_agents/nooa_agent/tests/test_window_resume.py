@@ -22,7 +22,7 @@ from fastapi import HTTPException
 
 from responses_api_agents.nooa_agent.app import NOOA_TERMINATION_REASON_KEY, _Episode
 from responses_api_agents.nooa_agent.tests.test_runner import WaitingAgent
-from responses_api_agents.nooa_agent.tests.test_window_rl import poll, window_agent
+from responses_api_agents.nooa_agent.tests.test_window_rl import SteppedRunner, next_poll, poll, window_agent
 from responses_api_agents.nooa_agent.tests.test_windows import FakeResources, llm_with_windows, rounded, solve
 
 
@@ -97,7 +97,7 @@ async def test_end_all_grades_the_open_window_with_its_reward() -> None:
 
 
 @pytest.mark.asyncio
-async def test_end_all_without_a_file_change_ends_with_the_masked_tail() -> None:
+async def test_end_all_without_any_file_change_keeps_a_zero_window() -> None:
     agent = window_agent("WaitingAgent", FakeResources({"a": 0.5}), {}, run_timeout_secs=600)
     WaitingAgent.ready = asyncio.Event()
     try:
@@ -108,8 +108,24 @@ async def test_end_all_without_a_file_change_ends_with_the_masked_tail() -> None
     finally:
         WaitingAgent.ready = None
     window = result.model_extra["ng_window"]
-    assert (window["index"], window["final"], window["masked"]) == (1, True, True)
+    assert (window["index"], window["final"], window["masked"], window["reward"]) == (1, True, False, 0.0)
     assert result.model_extra[NOOA_TERMINATION_REASON_KEY] == "link_end"
+
+
+@pytest.mark.asyncio
+async def test_end_all_after_an_earlier_change_masks_the_unchanged_tail(tmp_path: Path) -> None:
+    resources = FakeResources({"a": 0.30})
+    agent = window_agent("BudgetAgent", resources, {}, episode_registry_dir=str(tmp_path / "episodes"))
+    runner = agent.runner = SteppedRunner(resources)
+    first = await next_poll(agent, "changed", 0, runner)  # call 1 wrote "a"; call 2 is open
+    resources.file = "a"  # call 2's tools leave the file unchanged
+    polled = asyncio.create_task(poll(agent, "changed", 1))
+    assert await asyncio.wait_for(agent.end_all(), 5) == {"ended": ["changed"]}
+    end = await asyncio.wait_for(polled, 5)
+    assert first.reward == pytest.approx(0.5)
+    window = end.model_extra["ng_window"]
+    assert (window["index"], window["final"], window["masked"]) == (2, True, True)
+    assert end.model_extra[NOOA_TERMINATION_REASON_KEY] == "link_end"
 
 
 @pytest.mark.asyncio

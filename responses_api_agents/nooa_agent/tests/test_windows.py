@@ -86,7 +86,7 @@ def test_example_episode() -> None:
 
 
 def test_no_file_and_deleted_file() -> None:
-    assert [(w.first_turn, w.last_turn, w.reward) for w in run([(None, None)] * 5)] == [(0, 4, None)]
+    assert [(w.first_turn, w.last_turn, w.reward) for w in run([(None, None)] * 5)] == [(0, 4, 0.0)]
     assert rounded(run([("a", credit(0.4)), (None, None)])) == [0.6, -0.6]
 
 
@@ -241,6 +241,30 @@ async def test_file_present_before_the_first_call_gives_no_one_call_window() -> 
     ]
     assert rounded([w.window for w in windows]) == [0.7, None]  # 0.5 - NO_CREDIT (the sample's value)
     assert resources.paths.count("/grade_submission") == 2  # the sample once, then "a"
+
+
+@pytest.mark.asyncio
+async def test_episode_that_never_changes_the_file_keeps_one_zero_window() -> None:
+    """The start file (the sample) is never replaced: one trained window with reward 0."""
+    resources = FakeResources({"sample": -1.0})
+    resources.file = "sample"
+    llm, recorder, emitted = llm_with_windows(resources, {})
+    for _ in range(3):
+        await solve(llm)
+    closed = await recorder.close()
+    assert [(w.index, w.first_call_id, w.last_call_id, w.window.reward, w.masked) for w in emitted + closed] == [
+        (1, "response-1", "response-3", 0.0, False)
+    ]
+
+
+def test_tail_is_masked_only_after_an_earlier_file_change() -> None:
+    unchanged = WindowCutter()
+    unchanged.seed("sample", lambda: Grade("no_credit"))
+    assert unchanged.finish(4).reward == 0.0
+    changed = WindowCutter()
+    changed.seed("sample", lambda: Grade("no_credit"))
+    changed.after_turn(1, "a", lambda: credit(0.4))
+    assert changed.finish(4).reward is None
 
 
 @pytest.mark.asyncio

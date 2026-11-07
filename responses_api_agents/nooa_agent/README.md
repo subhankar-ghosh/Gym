@@ -41,8 +41,9 @@ the first policy call (NOOA's copy of the sample submission; no file = -0.2). It
 - The last window has `ng_window.final: true`. It is graded on every end: normal return (`completed`), `run_timeout`,
   `link_end`, `policy_budget_exceeded`, `context_full` (model server 400) and agent errors. These ends carry
   `nooa_termination_reason` and no failure class. Infrastructure errors mask the window (`ng_window.masked: true`).
-- The final tail (calls after the last file change) is masked: it is not trained. A cheat attempt in it still gets
-  the cheat penalty. So the last window is trained only if the file changed in it.
+- The final tail (calls after the last file change) is masked when the file changed earlier in the episode: it is
+  not trained. An episode that never changed the file keeps its one window with reward 0 (trained). A cheat attempt
+  in the tail still gets the cheat penalty.
 - `ng_window` also has `q`, `grade_status` and `grade_reason`: the raw grade of the file that closed the window
   (null for the tail).
 - `episode_registry_dir` keeps one JSON file per episode, saved after every policy call. After a restart, finished
@@ -53,8 +54,9 @@ the first policy call (NOOA's copy of the sample submission; no file = -0.2). It
   once in-flight calls finished. `POST /resume_all` extends the episode timeout by the pause and continues. The open
   window stays open: same process, same file.
 - `POST /end_all` (before the trainer job's last checkpoint) pauses every running episode, then ends it like a
-  `run_timeout` with reason `link_end`: the file is graded and the episode's last windows are emitted. It returns
-  when they are. An episode still starting is only paused.
+  `run_timeout` with reason `link_end`: the file is graded and the episode's last windows are emitted (same tail rule:
+  a change in the open window is graded with its reward; no change ever gives reward 0; else a masked tail). It
+  returns when they are. An episode still starting is only paused.
 
 `resources_servers/kaggle_nooa_rl` implements the two routes for Kaggle tasks.
 

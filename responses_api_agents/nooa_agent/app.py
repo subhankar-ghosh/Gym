@@ -498,8 +498,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
 
         Each episode is paused (its in-flight policy call finishes), then stopped like an
         expired run_timeout (reason ``link_end``): the file is graded, and the open window
-        gets its real reward if the file changed in it. With no change it is the final tail,
-        masked as at every episode end. Returns once the episodes' last windows are emitted.
+        gets its real reward if the file changed in it. With no change it is the final tail:
+        masked if the file changed earlier in the episode, else reward 0. Returns once the episodes' last windows are emitted.
         An episode still starting is left paused; the trainer saves it as before, and the
         next server ends it with a masked ``agent_restarted`` window.
         """

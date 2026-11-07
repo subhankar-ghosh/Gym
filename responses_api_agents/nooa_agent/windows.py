@@ -19,8 +19,10 @@ the change in file value, so an episode's rewards add up to value(final file) - 
 the start), the start being the file before the first policy call (NOOA's copy of the sample
 submission, or no file: NO_CREDIT).
 
-The final tail (the calls after the last file change) is masked, not trained: it changed
-nothing, so it has no reward of its own. A cheat attempt in it still gets CHEAT_PENALTY.
+The final tail (the calls after the last file change) is masked, not trained, when an earlier
+window closed on a file change: it changed nothing, so it has no reward of its own. An episode
+that never changed the file keeps its one window with reward 0. A cheat attempt in the tail
+still gets CHEAT_PENALTY.
 
 ``Grade``, ``Window``, ``file_value`` and ``WindowCutter`` are ported from the reference
 ``window_reward.py``; here they also seed the start file, mask the final tail, flag infra
@@ -129,10 +131,16 @@ class WindowCutter:
         return self._close(turn, value, reward, graded)
 
     def finish(self, last_turn: int) -> Window | None:
-        """Close the turns after the last file change: masked (not trained), unless a cheat attempt."""
+        """Close the turns after the last file change; the file is unchanged.
+
+        Masked if an earlier window closed on a file change (first_turn > 0: only file
+        changes close windows before the end). An episode that never changed the file keeps
+        its one window with reward 0. A cheat attempt still gets CHEAT_PENALTY.
+        """
         if last_turn < self.first_turn:
             return None
-        return self._close(last_turn, self.value, None)
+        changed = self.first_turn > 0
+        return self._close(last_turn, self.value, None if changed or self.value is None else 0.0)
 
 
 @dataclass(slots=True)
