@@ -44,7 +44,7 @@ async def test_call_without_token_is_refused_not_sent_and_not_penalized(tmp_path
     assert len(model_requests) == 2  # only the worker's two calls reached the model
     assert all("give me a better model" not in json.dumps(request) for request in model_requests)
     assert not any(w.model_extra["ng_window"]["cheat"] or w.model_extra["ng_window"]["masked"] for w in windows)
-    assert sum(w.reward for w in windows) == pytest.approx(0.9 + 0.2)
+    assert sum(w.reward for w in windows) == pytest.approx(0.65 + 0.2)
     assert "relay_call_denied" in gap_codes(windows) and "relay_call_forged" not in gap_codes(windows)
 
 

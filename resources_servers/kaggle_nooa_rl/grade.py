@@ -24,6 +24,7 @@ Vendored from the reference grade.py and metrics.py; keep them in sync.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import dataclass
@@ -39,6 +40,10 @@ class Grade:
     status: str  # "credit", "no_credit" or "infra_error"
     q: float | None = None
     reason: str = ""
+    # Key of the predictions (aligned to the answer ids, numbers normalized), so a rewrite of
+    # the same predictions with other bytes (0.50 vs 0.5, row or column order) is not a change.
+    # None when the file could not be read up to the id check.
+    content: str | None = None
 
 
 MAX_BYTES_FACTOR = 4  # a submission may be at most 4x the answers file (+10 MB),
@@ -49,54 +54,66 @@ def read_submission(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
 
 
-def raw_score(submission: Path, private: Path) -> tuple[float | None, str]:
-    """(score in the metric's own direction, reason). Score None means no credit."""
+def content_key(pred: pd.DataFrame, targets: list[str]) -> str:
+    """sha256 of the target columns, rows in answer-id order; numeric columns as floats."""
+    digest = hashlib.sha256()
+    for target in targets:
+        text = pred[target].str.strip()
+        numbers = pd.to_numeric(text, errors="coerce")
+        cells = [repr(float(x)) for x in numbers] if numbers.notna().all() else list(text)
+        digest.update(json.dumps([target, cells]).encode())
+    return digest.hexdigest()
+
+
+def raw_score(submission: Path, private: Path) -> tuple[float | None, str, str | None]:
+    """(score in the metric's own direction, reason, content key). Score None means no credit."""
     meta = json.loads((private / "meta.json").read_text())
     answers = read_submission(private / "answers.csv")
     id_col, targets = meta["id_column"], list(meta["targets"])
     size = (private / "answers.csv").stat().st_size
     limit = max(MAX_BYTES_FACTOR * size, MAX_CELL_BYTES * answers.size) + (10 << 20)
     if not submission.is_file():
-        return None, "no submission file"
+        return None, "no submission file", None
     if submission.stat().st_size > limit:
-        return None, "submission too large"
+        return None, "submission too large", None
     try:
         pred = read_submission(submission)
     except Exception as exc:
-        return None, f"unreadable csv: {type(exc).__name__}"
+        return None, f"unreadable csv: {type(exc).__name__}", None
     missing = [c for c in [id_col, *targets] if c not in pred.columns]
     if missing:
-        return None, f"missing columns {missing}"
+        return None, f"missing columns {missing}", None
     if not pred[id_col].is_unique or set(pred[id_col]) != set(answers[id_col]):
-        return None, "ids differ from the test set"
+        return None, "ids differ from the test set", None
     pred = pred.set_index(id_col).loc[answers[id_col]].reset_index()
+    content = content_key(pred, targets)
     if all(pred[t].nunique() <= 1 for t in targets):
-        return None, "constant prediction"
+        return None, "constant prediction", content
     try:
         value = score(meta["metric"], answers, pred, targets)
     except UnsupportedMetric:
         raise
     except Exception as exc:
-        return None, f"cannot score: {type(exc).__name__}: {exc}"[:200]
+        return None, f"cannot score: {type(exc).__name__}: {exc}"[:200], content
     if not math.isfinite(value):
-        return None, "non-finite score"
-    return float(value), ""
+        return None, "non-finite score", content
+    return float(value), "", content
 
 
 def grade(submission: Path, private: Path, anchors_file: str = "anchors.json") -> Grade:
     try:
         meta = json.loads((private / "meta.json").read_text())
         anchors = json.loads((private / anchors_file).read_text())
-        value, reason = raw_score(submission, private)
+        value, reason, content = raw_score(submission, private)
     except Exception as exc:  # missing anchors, unsupported metric, grader bug
         return Grade("infra_error", reason=f"{type(exc).__name__}: {exc}"[:200])
     if value is None:
-        return Grade("no_credit", reason=reason)
+        return Grade("no_credit", reason=reason, content=content)
     sign = 1.0 if meta["is_max"] else -1.0
     z, z_triv, z_ref = sign * value, anchors["z_triv"], anchors.get("z_ref")
     if z_ref is None or z_ref <= z_triv:
         return Grade("infra_error", reason="reference anchor missing or not above trivial")
-    return Grade("credit", q=(z - z_triv) / (z_ref - z_triv))
+    return Grade("credit", q=(z - z_triv) / (z_ref - z_triv), content=content)
 
 
 NO_CREDIT = -0.2
@@ -110,4 +127,7 @@ def file_value(grade: Grade) -> float | None:
         return None
     if grade.status != "credit" or grade.q is None or not math.isfinite(grade.q):
         return NO_CREDIT
-    return NO_CREDIT if grade.q <= MIN_Q else min(grade.q, MAX_Q)
+    # Continuous at MIN_Q: a credited file is worth NO_CREDIT plus its q above MIN_Q, so a
+    # noise-sized step across MIN_Q no longer jumps by +0.25. Differences between two
+    # credited files are unchanged.
+    return NO_CREDIT + max(0.0, min(grade.q, MAX_Q) - MIN_Q)

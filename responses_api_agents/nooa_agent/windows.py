@@ -48,7 +48,7 @@ LOGGER = logging.getLogger(__name__)
 NO_CREDIT = -0.2
 MIN_Q = 0.05
 MAX_Q = 3.0  # value is linear in q up to here; only real outliers (or leaks) hit it
-# Below every normal window reward: the lowest is NO_CREDIT - MAX_Q = -3.2 (MAX_Q -> no credit).
+# Below every normal window reward: the lowest is -(MAX_Q - MIN_Q) = -2.95 (MAX_Q -> no credit).
 CHEAT_PENALTY = -3.5
 # File hash used when the resources server cannot report one; the window is masked.
 HASH_UNAVAILABLE = "<unavailable>"
@@ -59,6 +59,7 @@ class Grade:
     status: str  # "credit", "no_credit" or "infra_error"
     q: float | None = None
     reason: str = ""
+    content: str | None = None  # prediction key from the grader; None: compare file bytes
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,10 @@ def file_value(grade: Grade) -> float | None:
         return None
     if grade.status != "credit" or grade.q is None or not math.isfinite(grade.q):
         return NO_CREDIT
-    return NO_CREDIT if grade.q <= MIN_Q else min(grade.q, MAX_Q)
+    # Continuous at MIN_Q: a credited file is worth NO_CREDIT plus its q above MIN_Q, so a
+    # noise-sized step across MIN_Q no longer jumps by +0.25. Differences between two
+    # credited files are unchanged.
+    return NO_CREDIT + max(0.0, min(grade.q, MAX_Q) - MIN_Q)
 
 
 class WindowCutter:
@@ -85,6 +89,8 @@ class WindowCutter:
 
     def __init__(self) -> None:
         self.file_hash: str | None = None  # None means no file
+        # What a window change is measured on: the grader's prediction key, else the file hash.
+        self.file_key: str | None = None
         self.value: float | None = NO_CREDIT
         self.first_turn = 0
         self.cheat_attempt = False
@@ -108,8 +114,12 @@ class WindowCutter:
         Its value is what the first window's reward is measured from, so a file that exists
         from the start (NOOA's fallback copy of the sample submission) closes no window.
         """
-        self.file_hash = file_hash
-        self.value = file_value(grade()) if file_hash is not None else NO_CREDIT
+        self.file_hash = self.file_key = file_hash
+        self.value = NO_CREDIT
+        if file_hash is not None:
+            graded = grade()
+            self.value = file_value(graded)
+            self.file_key = graded.content or file_hash
 
     def _close(self, last_turn: int, value: float | None, reward: float | None, grade: Grade | None = None) -> Window:
         if self.cheat_attempt:
@@ -122,10 +132,19 @@ class WindowCutter:
         return window
 
     def after_turn(self, turn: int, file_hash: str | None, grade: Callable[[], Grade]) -> Window | None:
-        """Close a window if the file changed. `grade` is only called then."""
+        """Close a window if the predictions changed. `grade` is only called if the bytes did.
+
+        New bytes with the same predictions (the grader's content key) close no window: the
+        turns stay in the open window, so rewriting a file cannot cut windows at will.
+        """
         if file_hash == self.file_hash:
             return None
         graded = grade() if file_hash is not None else None
+        key = (graded.content if graded is not None else None) or file_hash
+        if key == self.file_key:
+            self.file_hash = file_hash
+            return None
+        self.file_key = key
         value = file_value(graded) if graded is not None else NO_CREDIT
         reward = None if value is None or self.value is None else value - self.value
         self.file_hash = file_hash
@@ -362,7 +381,7 @@ class WindowRecorder:
                 return file_hash, None
             graded = await self._post("/grade_submission")
             # The graded copy's hash wins: the file may have changed after /submission_hash.
-            grade = Grade(graded["status"], graded.get("q"), graded.get("reason", ""))
+            grade = Grade(graded["status"], graded.get("q"), graded.get("reason", ""), graded.get("content"))
             return graded["hash"], grade
         except Exception as error:  # noqa: BLE001 -- an infra failure masks the window
             LOGGER.warning("submission hash or grade unavailable: %s: %s", type(error).__name__, error)

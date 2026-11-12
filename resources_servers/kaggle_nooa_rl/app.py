@@ -102,6 +102,7 @@ class GradeSubmissionResponse(SubmissionHashResponse):
     status: str  # "credit", "no_credit" or "infra_error"
     q: float | None = None
     reason: str = ""
+    content: str | None = None  # prediction key (grade.Grade.content)
 
 
 def _open_submission(workspace: Path) -> BinaryIO | None:

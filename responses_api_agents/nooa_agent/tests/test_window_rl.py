@@ -91,7 +91,7 @@ def assert_graded_final(result: Any, reason: str) -> None:
     window = result.model_extra["ng_window"]
     assert window["final"] is True
     assert window["masked"] is False
-    assert result.reward == pytest.approx(0.5 - (-0.2))  # value of the graded file minus NO_CREDIT
+    assert result.reward == pytest.approx(0.25 - (-0.2))  # value of the graded file (q 0.5) minus NO_CREDIT
     assert result.model_extra["terminal_response_id"] == window["last_call_id"]
 
 
@@ -257,7 +257,7 @@ async def test_long_poll_returns_each_window_once_ready_and_again_on_repoll(tmp_
         (2, "response-2", False),
         (3, "response-3", True),
     ]
-    assert [round(result.reward, 6) for result in (first, second, third)] == [0.5, 0.25, 0.05]
+    assert [round(result.reward, 6) for result in (first, second, third)] == [0.25, 0.25, 0.05]
     assert first.model_extra["episode_id"] == "episode-1"
     assert "after" not in first.model_extra
     with pytest.raises(HTTPException) as error:
@@ -328,7 +328,7 @@ async def test_crashed_episode_task_ends_with_a_masked_window_instead_of_hanging
     )
 
     assert first.model_extra["ng_window"]["last_call_id"] == "response-1"
-    assert first.reward == pytest.approx(0.7)
+    assert first.reward == pytest.approx(0.45)
     window = end.model_extra["ng_window"]
     assert (window["index"], window["final"], window["masked"]) == (2, True, True)
     assert end.model_extra[NOOA_TERMINATION_REASON_KEY] == "episode_crashed"

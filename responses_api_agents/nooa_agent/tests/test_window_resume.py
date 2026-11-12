@@ -49,8 +49,8 @@ async def test_resume_keeps_the_open_window_and_its_reward() -> None:
     assert [(w.index, w.window.first_turn, w.window.last_turn) for w in windows] == [(1, 0, 0), (2, 1, 1), (3, 2, 2)]
     # The window spanning the pause is not masked: the file its tools wrote during the
     # pause closes it with its own reward (0.50 - 0.30).
-    assert rounded([w.window for w in windows]) == [0.5, 0.2, 0.4]
-    assert windows[1].window.value == 0.50
+    assert rounded([w.window for w in windows]) == [0.25, 0.2, 0.4]
+    assert windows[1].window.value == pytest.approx(0.25)
     assert windows[1].last_call_id == "response-2"
 
 
@@ -91,7 +91,7 @@ async def test_end_all_grades_the_open_window_with_its_reward() -> None:
         WaitingAgent.ready = None
     window = result.model_extra["ng_window"]
     assert (window["final"], window["masked"], window["last_call_id"]) == (True, False, "response-1")
-    assert result.reward == pytest.approx(0.7)
+    assert result.reward == pytest.approx(0.45)
     assert result.model_extra[NOOA_TERMINATION_REASON_KEY] == "link_end"
     assert await agent.resume_all() == {"resumed": []}
 
@@ -122,7 +122,7 @@ async def test_end_all_after_an_earlier_change_masks_the_unchanged_tail(tmp_path
     polled = asyncio.create_task(poll(agent, "changed", 1))
     assert await asyncio.wait_for(agent.end_all(), 5) == {"ended": ["changed"]}
     end = await asyncio.wait_for(polled, 5)
-    assert first.reward == pytest.approx(0.5)
+    assert first.reward == pytest.approx(0.25)
     window = end.model_extra["ng_window"]
     assert (window["index"], window["final"], window["masked"]) == (2, True, True)
     assert end.model_extra[NOOA_TERMINATION_REASON_KEY] == "link_end"

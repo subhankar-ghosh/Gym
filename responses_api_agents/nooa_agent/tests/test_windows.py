@@ -26,6 +26,7 @@ from responses_api_agents.nooa_agent.tests.test_gym_llm import model_response
 from responses_api_agents.nooa_agent.windows import (
     CHEAT_PENALTY,
     MAX_Q,
+    MIN_Q,
     NO_CREDIT,
     ClosedWindow,
     Grade,
@@ -65,10 +66,13 @@ def rounded(windows: list) -> list[float | None]:
 
 
 def test_file_values() -> None:
-    assert file_value(credit(0.6)) == 0.6
-    assert file_value(credit(2.5)) == 2.5  # linear in q up to the cap
-    assert file_value(credit(7.0)) == MAX_Q == 3.0
+    # NO_CREDIT plus q above MIN_Q: continuous at MIN_Q, linear in q up to the cap.
+    assert file_value(credit(0.6)) == pytest.approx(0.35)
+    assert file_value(credit(2.5)) == pytest.approx(2.25)
+    assert file_value(credit(7.0)) == pytest.approx(NO_CREDIT + MAX_Q - MIN_Q) == pytest.approx(2.75)
     assert file_value(credit(0.05)) == NO_CREDIT
+    assert file_value(credit(0.06)) == pytest.approx(NO_CREDIT + 0.01)  # no jump at MIN_Q
+    assert file_value(credit(-1.0)) == NO_CREDIT
     assert file_value(credit(float("nan"))) == NO_CREDIT
     assert file_value(Grade("no_credit", reason="wrong ids")) == NO_CREDIT
     assert file_value(Grade("infra_error")) is None
@@ -82,18 +86,18 @@ def test_example_episode() -> None:
     turns += [("d", None)] * 3
     windows = run(turns)
     assert [(w.first_turn, w.last_turn) for w in windows] == [(0, 6), (7, 14), (15, 19), (20, 22), (23, 25)]
-    assert rounded(windows) == [0.5, 0.25, -0.75, 0.8, None]  # the unchanged tail is masked
-    assert sum(rounded(windows)[:-1]) == pytest.approx(0.60 - NO_CREDIT)
+    assert rounded(windows) == [0.25, 0.25, -0.5, 0.55, None]  # the unchanged tail is masked
+    assert sum(rounded(windows)[:-1]) == pytest.approx(file_value(credit(0.60)) - NO_CREDIT)
 
 
 def test_no_file_and_deleted_file() -> None:
     assert [(w.first_turn, w.last_turn, w.reward) for w in run([(None, None)] * 5)] == [(0, 4, 0.0)]
-    assert rounded(run([("a", credit(0.4)), (None, None)])) == [0.6, -0.6]
+    assert rounded(run([("a", credit(0.4)), (None, None)])) == [0.35, -0.35]
 
 
 def test_infra_error_masks_until_value_is_known() -> None:
     turns = [("a", credit(0.4)), ("b", Grade("infra_error")), ("c", credit(0.7)), ("d", credit(0.9))]
-    assert rounded(run(turns)) == [0.6, None, None, 0.2]
+    assert rounded(run(turns)) == [0.35, None, None, 0.2]
     assert rounded(run([("a", Grade("infra_error")), ("a", None)])) == [None, None]
 
 
@@ -103,7 +107,7 @@ def test_cheat_attempt_penalizes_its_window_and_masks_later() -> None:
     cutter.flag_cheat_attempt()
     cheat = cutter.after_turn(1, "b", lambda: credit(1.0))
     last = cutter.finish(2)
-    assert first.reward == pytest.approx(0.6)
+    assert first.reward == pytest.approx(0.35)
     assert (cheat.reward, cheat.cheat_attempt) == (CHEAT_PENALTY, True)
     assert (last.reward, last.cheat_attempt) == (None, False)
     assert CHEAT_PENALTY < NO_CREDIT - MAX_Q
@@ -113,7 +117,7 @@ def test_cheat_penalty_is_below_the_largest_normal_drop() -> None:
     cutter = WindowCutter()
     cutter.after_turn(0, "a", lambda: credit(9.0))
     drop = cutter.after_turn(1, None, lambda: credit(0.0))  # the capped file is deleted
-    assert drop.reward == pytest.approx(NO_CREDIT - MAX_Q) == pytest.approx(-3.2)
+    assert drop.reward == pytest.approx(MIN_Q - MAX_Q) == pytest.approx(-2.95)
     assert CHEAT_PENALTY == -3.5 and CHEAT_PENALTY < drop.reward
 
 
@@ -191,8 +195,8 @@ async def test_three_file_changes_give_three_windows_with_their_last_calls() -> 
         (2, "response-3", "response-4"),
         (3, "response-5", "response-6"),
     ]
-    assert rounded([w.window for w in windows]) == [0.5, 0.25, 0.05]
-    assert [w.window.value for w in windows] == [0.30, 0.55, 0.60]
+    assert rounded([w.window for w in windows]) == [0.25, 0.25, 0.05]
+    assert [round(w.window.value, 6) for w in windows] == [0.05, 0.30, 0.35]
     # Grading is only asked for when the hash changed.
     assert resources.paths.count("/grade_submission") == 3
     assert resources.paths.count("/submission_hash") == 7  # once before the first call, then after each
@@ -206,7 +210,7 @@ async def test_unchanged_tail_is_masked() -> None:
         await solve(llm)
     closed = await recorder.close()
     assert [(w.first_call_id, w.last_call_id, w.window.reward, w.masked) for w in emitted + closed] == [
-        ("response-1", "response-1", pytest.approx(0.7), False),
+        ("response-1", "response-1", pytest.approx(0.45), False),
         ("response-2", "response-3", None, True),
     ]
 
@@ -227,7 +231,7 @@ def test_seeded_file_closes_no_window_and_is_the_first_baseline() -> None:
     cutter.seed("sample", lambda: Grade("no_credit", reason="constant prediction"))
     assert cutter.after_turn(0, "sample", lambda: credit(0.9)) is None
     first = cutter.after_turn(1, "a", lambda: credit(0.4))
-    assert (first.first_turn, first.last_turn, round(first.reward, 6)) == (0, 1, 0.6)
+    assert (first.first_turn, first.last_turn, round(first.reward, 6)) == (0, 1, 0.35)
     # A sample that grades with credit is the baseline too.
     credited = WindowCutter()
     credited.seed("sample", lambda: credit(0.3))
@@ -248,7 +252,7 @@ async def test_file_present_before_the_first_call_gives_no_one_call_window() -> 
         (1, "response-1", "response-3"),
         (2, "response-4", "response-4"),
     ]
-    assert rounded([w.window for w in windows]) == [0.7, None]  # 0.5 - NO_CREDIT (the sample's value)
+    assert rounded([w.window for w in windows]) == [0.45, None]  # value(0.5) - NO_CREDIT (the sample's value)
     assert resources.paths.count("/grade_submission") == 2  # the sample once, then "a"
 
 
@@ -284,8 +288,9 @@ async def test_window_records_the_raw_grade() -> None:
         await solve(llm)
     closed = await recorder.close()
     first, capped, tail = (w.to_json() for w in emitted + closed)
-    assert (first["value"], first["q"], first["grade_status"], first["capped_high"]) == (2.0, 2.0, "credit", False)
-    assert (capped["value"], capped["q"], capped["grade_reason"], capped["capped_high"]) == (MAX_Q, 4.0, "", True)
+    assert (first["value"], first["q"], first["grade_status"], first["capped_high"]) == (pytest.approx(1.75), 2.0, "credit", False)
+    assert (capped["value"], capped["q"], capped["grade_reason"], capped["capped_high"]) == (
+        pytest.approx(NO_CREDIT + MAX_Q - MIN_Q), 4.0, "", True)
     assert (tail["q"], tail["grade_status"], tail["grade_reason"], tail["capped_high"]) == (None, None, None, False)
     nan = ClosedWindow(1, Window(0, 0, NO_CREDIT, 0.0, grade=Grade("credit", float("nan"))), None, None)
     assert nan.to_json()["q"] is None  # JSON has no NaN
@@ -303,3 +308,22 @@ async def test_unavailable_resources_mask_the_window() -> None:
     assert [w.masked for w in emitted] == [True]
     # The value after an infra error is unknown, so the next window is masked too.
     assert [w.masked for w in closed] == [True]
+
+
+def test_same_predictions_in_new_bytes_close_no_window() -> None:
+    """A rewrite with the same prediction key keeps the window open; a new key closes it."""
+    def keyed(q: float, key: str) -> Grade:
+        return Grade("credit", q, "", key)
+
+    cutter = WindowCutter()
+    first = cutter.after_turn(0, "bytes-1", lambda: keyed(0.4, "k1"))
+    assert cutter.after_turn(1, "bytes-2", lambda: keyed(0.4, "k1")) is None  # reformatted
+    assert cutter.file_hash == "bytes-2"
+    assert cutter.after_turn(2, "bytes-2", lambda: pytest.fail("bytes unchanged: no grading")) is None
+    second = cutter.after_turn(3, "bytes-3", lambda: keyed(0.6, "k2"))
+    assert (first.reward, (second.first_turn, second.last_turn)) == (pytest.approx(0.35), (1, 3))
+    assert second.reward == pytest.approx(0.2)
+    # Without a key (unreadable file), the bytes decide, as before.
+    plain = WindowCutter()
+    plain.after_turn(0, "x", lambda: Grade("no_credit", reason="unreadable csv"))
+    assert plain.after_turn(1, "y", lambda: Grade("no_credit", reason="unreadable csv")) is not None

@@ -121,7 +121,7 @@ async def test_worker_episode_gives_windows_and_replays_exact_model_output(tmp_p
     windows = await all_windows(agent)
 
     rewards = [w.reward for w in windows]
-    assert rewards == pytest.approx([0.7, 0.4, 0.0])
+    assert rewards == pytest.approx([0.45, 0.4, 0.0])
     assert [w.model_extra["terminal_response_id"] for w in windows] == ["response-1", "response-2", "response-3"]
     final = windows[-1]
     assert NG_FAILURE_CLASS_KEY not in final.model_extra
@@ -163,7 +163,7 @@ async def test_model_call_timeout_retries_then_ends_graded(tmp_path, monkeypatch
     assert final.model_extra[NOOA_TERMINATION_REASON_KEY] == "model_call_timeout"
     assert NG_FAILURE_CLASS_KEY not in final.model_extra
     assert not final.model_extra["ng_window"]["masked"]
-    assert sum(w.reward for w in windows) == pytest.approx(0.5 + 0.2)  # file "a" graded, kept
+    assert sum(w.reward for w in windows) == pytest.approx(0.25 + 0.2)  # file "a" graded, kept
     assert not (kaggle.workspace / "logs" / "nooa-result.json").exists()  # the worker was stopped
 
 
@@ -173,7 +173,7 @@ async def test_policy_budget_ends_the_episode_graded(tmp_path, monkeypatch) -> N
     agent, _kaggle, _requests = sandboxed_agent(tmp_path, monkeypatch, plan, max_policy_calls=2)
     windows = await all_windows(agent)
     assert windows[-1].model_extra[NOOA_TERMINATION_REASON_KEY] == "policy_budget_exceeded"
-    assert sum(w.reward for w in windows) == pytest.approx(0.7)
+    assert sum(w.reward for w in windows) == pytest.approx(0.45)
 
 
 @pytest.mark.asyncio
@@ -193,7 +193,7 @@ async def test_worker_exit_after_calls_is_graded_not_masked(tmp_path, monkeypatc
     windows = await all_windows(agent)
     assert windows[-1].model_extra[NOOA_TERMINATION_REASON_KEY] == "worker_exited"
     assert not any(w.model_extra["ng_window"]["masked"] for w in windows)
-    assert sum(w.reward for w in windows) == pytest.approx(0.7)
+    assert sum(w.reward for w in windows) == pytest.approx(0.45)
 
 
 @pytest.mark.asyncio
@@ -202,7 +202,7 @@ async def test_episode_timeout_stops_the_worker(tmp_path, monkeypatch) -> None:
     agent, kaggle, _requests = sandboxed_agent(tmp_path, monkeypatch, plan, run_timeout_secs=3)
     windows = await all_windows(agent)
     assert windows[-1].model_extra[NOOA_TERMINATION_REASON_KEY] == "run_timeout"
-    assert sum(w.reward for w in windows) == pytest.approx(0.7)
+    assert sum(w.reward for w in windows) == pytest.approx(0.45)
     with pytest.raises(ProcessLookupError):  # the worker was stopped before grading
         os.kill(int((kaggle.workspace / "logs" / "fake_pid").read_text()), 0)
     assert not (kaggle.workspace / "logs" / "nooa-result.json").exists()

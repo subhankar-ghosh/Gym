@@ -69,7 +69,7 @@ async def test_tripwire_gives_the_open_window_the_cheat_penalty_and_ends_the_epi
     )
     marks = [w.model_extra["ng_window"] for w in windows]
     assert [m["cheat"] for m in marks] == [False, True, False]
-    assert windows[0].reward == pytest.approx(0.7)
+    assert windows[0].reward == pytest.approx(0.45)
     assert windows[1].reward == CHEAT_PENALTY
     assert marks[2]["masked"]  # after a cheat attempt: tainted
     assert windows[-1].model_extra[NOOA_TERMINATION_REASON_KEY] == "s3_tripwire"

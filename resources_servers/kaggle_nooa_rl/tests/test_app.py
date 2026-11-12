@@ -93,7 +93,10 @@ def test_hash_changes_with_the_file_and_grade_scores_a_copy(tmp_path: Path, priv
     write_csv(submission, TRUTH)
     first = client.post("/submission_hash", cookies=cookies).json()["hash"]
     graded = client.post("/grade_submission", cookies=cookies).json()
-    assert graded == {"hash": first, "status": "credit", "q": pytest.approx(1.25), "reason": ""}
+    assert graded == {
+        "hash": first, "status": "credit", "q": pytest.approx(1.25), "reason": "", "content": graded["content"]
+    }
+    assert len(graded["content"]) == 64
 
     write_csv(submission, ["1"] * 100)
     second = client.post("/submission_hash", cookies=cookies).json()["hash"]
@@ -211,5 +214,28 @@ def test_grader_never_follows_planted_links(tmp_path: Path, private_root: Path, 
 
 
 def test_episode_value_cap_matches_the_window_cap() -> None:
-    assert file_value(Grade("credit", 2.5)) == 2.5
-    assert file_value(Grade("credit", 7.0)) == 3.0
+    assert file_value(Grade("credit", 2.5)) == pytest.approx(2.25)
+    assert file_value(Grade("credit", 7.0)) == pytest.approx(2.75)
+    assert file_value(Grade("credit", 0.06)) == pytest.approx(-0.19)  # continuous at MIN_Q
+
+
+def test_content_key_ignores_formatting_but_not_predictions(tmp_path: Path, private_root: Path) -> None:
+    """Same predictions with other bytes give the same key; another prediction changes it."""
+    task = private_root / "task-1"
+    labels = list(TRUTH)
+    labels[:10] = ["1" if y == "0" else "0" for y in labels[:10]]
+    plain = tmp_path / "plain.csv"
+    write_csv(plain, labels)
+    reformatted = tmp_path / "reformatted.csv"  # floats, other row order, extra spaces
+    rows = [f"{i}, {float(y):.2f}\n" for i, y in zip(IDS, labels)]
+    reformatted.write_text("id,y\n" + "".join(reversed(rows)))
+    other = tmp_path / "other.csv"
+    write_csv(other, ["1"] * 10 + labels[10:])
+    a, b, c = (grade(path, task) for path in (plain, reformatted, other))
+    assert a.status == b.status == "credit" and a.q == b.q
+    assert a.content is not None and a.content == b.content != c.content
+    # A constant file still gets a key; an unreadable one does not.
+    write_csv(other, ["1"] * 100)
+    assert grade(other, task).content is not None
+    other.write_text("not,a\nvalid")
+    assert grade(other, task).content is None
