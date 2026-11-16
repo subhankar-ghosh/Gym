@@ -95,6 +95,10 @@ class NOOASandboxConfig(BaseModel):
     max_gpu_secs: float | None = Field(default=None, gt=0)
     max_gpu_queue_secs: float = Field(default=1800, ge=0)
     time_limit_secs: float = Field(default=12600, gt=0)
+    # >0: an early return_result of the main task (more than 30 min and 30 turns left) is
+    # refused, up to this many times, each at least 5 turns of work apart; a quicker retry is
+    # refused again without counting (at most 20 refusals in all). The task prompt says so.
+    early_finish_refusals: int = Field(default=0, ge=0)
     validation_timeout_secs: float = Field(default=300, gt=0)
     context_window: int = Field(default=131072, gt=0)  # = the policy server's max context (vLLM max_model_len)
     # Client-side limit per model call; a call with no reply is retried, then the episode

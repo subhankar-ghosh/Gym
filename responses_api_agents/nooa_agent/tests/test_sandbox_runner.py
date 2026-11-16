@@ -289,3 +289,15 @@ def test_command_caps_reach_the_worker_and_set_the_cell_timeout() -> None:
     # No caps: cell_timeout_secs, unchanged.
     own, tail = split(command(cell_timeout_secs=100))
     assert "--max-shell-secs" not in own and tail["cell"] == "100.0"
+
+
+def test_early_finish_refusals_reach_the_worker_only_when_set() -> None:
+    def own(**options: int) -> list[str]:
+        sandbox = NOOASandboxConfig(python="/opt/nooa/bin/python", preflight=False, **options)
+        runner = SandboxedNOOARunner(sandbox=sandbox, server_client=None, model_server_name="m", max_policy_calls=1)
+        command = runner.command({"workspace": "/runs/episodes/e1", "runs_root": "/runs"})
+        return command[: command.index("--")]
+
+    assert "--early-finish-refusals" not in own()
+    flags = own(early_finish_refusals=3)
+    assert flags[flags.index("--early-finish-refusals") + 1] == "3"

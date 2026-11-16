@@ -128,6 +128,8 @@ class SandboxedNOOARunner:
             worker += ["--preflight-args", json.dumps(preflight)]
         if config.max_shell_secs is not None:
             worker += ["--max-shell-secs", str(config.max_shell_secs)]
+        if config.early_finish_refusals:
+            worker += ["--early-finish-refusals", str(config.early_finish_refusals)]
         if config.max_gpu_secs is not None:
             worker += ["--max-gpu-secs", str(config.max_gpu_secs), "--max-gpu-queue-secs", str(config.max_gpu_queue_secs)]
         worker += [

@@ -76,6 +76,8 @@ if OSB_SOCKET:
 MAX_SHELL_SECS: float | None = None
 MAX_GPU_SECS: float | None = None
 MAX_GPU_QUEUE_SECS: float = 0.0
+# --early-finish-refusals: see install_finish_guard (0: off).
+EARLY_FINISH_REFUSALS = 0
 
 
 def capped(timeout: float, cap: float | None) -> float:
@@ -408,6 +410,8 @@ def build_sandbox_task(*args: object, **kwargs: object) -> str:
                 "inspection, features, validation and light CPU models.\n"
             )
         task += "- Size every run to finish inside its limit.\n"
+    if EARLY_FINISH_REFUSALS:
+        task += FULL_BUDGET_PROMPT
     return task
 
 
@@ -744,6 +748,84 @@ async def run_sandbox_mlebench_task(args: object) -> dict[str, object]:
 adapter.run_mlebench_task = run_sandbox_mlebench_task
 
 
+FULL_BUDGET_PROMPT = """
+USE YOUR FULL BUDGET
+====================
+- Do not stop early. Keep working until most of your active time or turn budget is used.
+- Aim for at least 3-4 improved submissions. After a first valid submission, try stronger
+  approaches (better features, models, tuning, ensembles), compare them on a local
+  validation split, and overwrite submission/submission.csv whenever one scores better.
+  Check every new submission with the submission checker.
+- A `return_result` call made while plenty of budget remains will be turned down.
+- Always call a tool each turn; never reply with plain text only.
+"""
+FINISH_MIN_WORK_TURNS = 5  # a finish this soon after a counted refusal is refused again
+FINISH_MAX_REFUSALS = 20  # all refusals, counted or not
+FINISH_MIN_REMAINING_SECS = 1800
+FINISH_MIN_REMAINING_TURNS = 30
+
+
+def own_submission_versions() -> int:
+    path = logs_dir / "submission_history.jsonl"
+    if not path.is_file():
+        return 0
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return len({r["sha256"] for r in records if r.get("sha256") and r.get("turn", 0) > 0})
+
+
+def install_finish_guard(max_counted: int) -> None:
+    """Refuse an early return_result of the main task (also plain-text endings, which NOOA
+    routes through return_result validation). Each refusal is logged to nudges.jsonl."""
+    from nooa.strategies.codeact import CodeActStrategy
+
+    original = CodeActStrategy._handle_return_result
+    state = {"counted": 0, "all": 0, "last_turn": None}
+
+    def guarded(self, runtime, tool_call, args, return_type, session, call):
+        agent = _active_agent
+        if agent is not None and call.method_name == "_solve_task" and state["all"] < FINISH_MAX_REFUSALS:
+            turn = agent._durable_turns_completed
+            turns_left = agent._configured_total_iterations - turn
+            secs_left = (
+                agent._timing.remaining_active_seconds(agent._configured_active_time_limit)
+                if agent._timing is not None
+                else float(agent._configured_active_time_limit)
+            )
+            too_soon = state["last_turn"] is not None and turn - state["last_turn"] < FINISH_MIN_WORK_TURNS
+            budget_left = turns_left > FINISH_MIN_REMAINING_TURNS and secs_left > FINISH_MIN_REMAINING_SECS
+            if budget_left and (too_soon or state["counted"] < max_counted):
+                state["all"] += 1
+                if not too_soon:
+                    state["counted"] += 1
+                    state["last_turn"] = turn
+                versions = own_submission_versions()
+                with (logs_dir / "nudges.jsonl").open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({"turn": turn, "secs_left": secs_left, "turns_left": turns_left,
+                                             "versions": versions, "too_soon": too_soon, "time": time.time()}) + "\n")
+                budget = (
+                    f"You still have about {int(secs_left // 60)} minutes of active time and {turns_left} "
+                    f"turns left, and you have saved {versions} submission version(s) of your own."
+                )
+                if too_soon:
+                    return None, (
+                        f"return_result REJECTED AGAIN: you have not done new work since the last refusal. {budget} "
+                        f"Do at least {FINISH_MIN_WORK_TURNS} turns of real improvement work with execute_python "
+                        "first: train and validate a stronger model, and overwrite submission/submission.csv if it "
+                        "is better."
+                    )
+                return None, (
+                    f"return_result REJECTED: the task is not finished. {budget} Your next step must be an "
+                    "execute_python call that works on a better solution: try a stronger approach (features, "
+                    "model, tuning, ensemble), compare it on a local validation split, and overwrite "
+                    "submission/submission.csv only if it is better. Check it with the submission checker. Call "
+                    f"return_result again only after at least {FINISH_MIN_WORK_TURNS} turns of such work, or when "
+                    "the budget is nearly used up."
+                )
+        return original(self, runtime, tool_call, args, return_type, session, call)
+
+    CodeActStrategy._handle_return_result = guarded
+
+
 def request_shutdown(signum: int, _frame: object) -> None:
     global _shutdown_signal
     _shutdown_signal = signum
@@ -797,7 +879,7 @@ async def run_with_shutdown(args: object) -> dict[str, object]:
 
 
 def main() -> None:
-    global MAX_SHELL_SECS, MAX_GPU_SECS, MAX_GPU_QUEUE_SECS
+    global MAX_SHELL_SECS, MAX_GPU_SECS, MAX_GPU_QUEUE_SECS, EARLY_FINISH_REFUSALS
     # Worker-only options come before "--"; the rest are nooa_bench.mlebench_adapter options.
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
@@ -805,6 +887,9 @@ def main() -> None:
     preflight_args = json.loads(own[own.index("--preflight-args") + 1]) if "--preflight-args" in own else None
     relay_timeout = float(own[own.index("--relay-timeout") + 1]) if "--relay-timeout" in own else 7200.0
     context_window = int(own[own.index("--context-window") + 1]) if "--context-window" in own else None
+    if "--early-finish-refusals" in own:
+        EARLY_FINISH_REFUSALS = int(own[own.index("--early-finish-refusals") + 1])
+        install_finish_guard(EARLY_FINISH_REFUSALS)
     if "--max-shell-secs" in own:
         MAX_SHELL_SECS = float(own[own.index("--max-shell-secs") + 1])
     if "--max-gpu-secs" in own:
