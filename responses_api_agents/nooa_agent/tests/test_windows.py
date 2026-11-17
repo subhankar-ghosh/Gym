@@ -51,9 +51,9 @@ def credit(q: float) -> Grade:
     return Grade("credit", q)
 
 
-def run(turns: list[tuple[str | None, Grade | None]]) -> list:
+def run(turns: list[tuple[str | None, Grade | None]], cutter: WindowCutter | None = None) -> list:
     """Each turn gives (file hash after the turn, grade if the file changed)."""
-    cutter, windows = WindowCutter(), []
+    cutter, windows = cutter or WindowCutter(), []
     for turn, (file_hash, grade) in enumerate(turns):
         window = cutter.after_turn(turn, file_hash, lambda grade=grade: grade)
         windows += [window] if window else []
@@ -88,6 +88,21 @@ def test_example_episode() -> None:
     assert [(w.first_turn, w.last_turn) for w in windows] == [(0, 6), (7, 14), (15, 19), (20, 22), (23, 25)]
     assert rounded(windows) == [0.25, 0.25, -0.5, 0.55, None]  # the unchanged tail is masked
     assert sum(rounded(windows)[:-1]) == pytest.approx(file_value(credit(0.60)) - NO_CREDIT)
+
+
+def test_level_bonus_pays_long_enough_windows_up_to_a_cap() -> None:
+    turns = [(None, None)] * 6 + [("a", credit(0.30))]  # 7 turns, value 0.05
+    turns += [("a", None)] * 7 + [("b", credit(0.55))]  # 8 turns, value 0.30
+    turns += [("b", None)] * 4 + [("c", Grade("no_credit", reason="wrong ids"))]  # 5 turns, -0.2
+    turns += [("c", None)] * 2 + [("d", credit(0.60))]  # 3 turns: too short for the bonus
+    turns += [("d", None)] * 3
+    # Change plus value of the new file; the short window keeps only its change.
+    assert rounded(run(turns, WindowCutter(level_weight=1.0))) == [0.3, 0.55, -0.7, 0.55, None]
+    # Only the first two long windows get the bonus.
+    assert rounded(run(turns, WindowCutter(level_weight=1.0, level_max_windows=2))) == [0.3, 0.55, -0.5, 0.55, None]
+    # Weight scales only the level part; weight 0 is the plain change.
+    assert rounded(run(turns, WindowCutter(level_weight=0.5))) == [0.275, 0.4, -0.6, 0.55, None]
+    assert rounded(run(turns, WindowCutter(level_weight=0.0))) == [0.25, 0.25, -0.5, 0.55, None]
 
 
 def test_no_file_and_deleted_file() -> None:

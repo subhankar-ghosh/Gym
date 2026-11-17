@@ -17,7 +17,8 @@
 A window is the policy calls between two changes of the submission file. Its reward is
 the change in file value, so an episode's rewards add up to value(final file) - value(file at
 the start), the start being the file before the first policy call (NOOA's copy of the sample
-submission, or no file: NO_CREDIT).
+submission, or no file: NO_CREDIT). With a level weight (WindowCutter(level_weight=...)),
+a window that ran long enough also earns level_weight * value of its new file.
 
 The final tail (the calls after the last file change) is masked, not trained, when an earlier
 window closed on a file change: it changed nothing, so it has no reward of its own. An episode
@@ -87,7 +88,14 @@ def file_value(grade: Grade) -> float | None:
 class WindowCutter:
     """Call after_turn() after every agent turn and finish() when the episode ends."""
 
-    def __init__(self) -> None:
+    def __init__(self, level_weight: float = 0.0, level_min_turns: int = 5, level_max_windows: int = 8) -> None:
+        # Level bonus (off at 0): a window that closes on a new file also earns
+        # level_weight * value(file), if it ran at least level_min_turns turns, for at most
+        # level_max_windows windows per episode. Extra work that keeps a good file then pays.
+        self.level_weight = level_weight
+        self.level_min_turns = level_min_turns
+        self.level_max_windows = level_max_windows
+        self.levels_paid = 0
         self.file_hash: str | None = None  # None means no file
         # What a window change is measured on: the grader's prediction key, else the file hash.
         self.file_key: str | None = None
@@ -147,6 +155,14 @@ class WindowCutter:
         self.file_key = key
         value = file_value(graded) if graded is not None else NO_CREDIT
         reward = None if value is None or self.value is None else value - self.value
+        if (
+            reward is not None
+            and self.level_weight
+            and turn - self.first_turn + 1 >= self.level_min_turns
+            and self.levels_paid < self.level_max_windows
+        ):
+            reward += self.level_weight * value
+            self.levels_paid += 1
         self.file_hash = file_hash
         return self._close(turn, value, reward, graded)
 
@@ -227,13 +243,14 @@ class WindowRecorder:
         cookies: dict[str, str],
         on_window: Callable[[ClosedWindow], None] | None = None,
         on_turn: Callable[[], None] | None = None,
+        cutter: WindowCutter | None = None,
     ) -> None:
         self._server_client = server_client
         self._resources_server_name = resources_server_name
         self._cookies = cookies
         self._on_window = on_window
         self._on_turn = on_turn
-        self.cutter = WindowCutter()
+        self.cutter = cutter if cutter is not None else WindowCutter()
         self.responses: list[NeMoGymResponse] = []
         self.windows: list[ClosedWindow] = []
         self._held: list[ClosedWindow] = []

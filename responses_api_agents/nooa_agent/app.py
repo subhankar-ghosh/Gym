@@ -51,7 +51,7 @@ from responses_api_agents.nooa_agent.runner import (
     NOOARunResult,
 )
 from responses_api_agents.nooa_agent.sandbox_runner import SandboxedNOOARunner
-from responses_api_agents.nooa_agent.windows import ClosedWindow, WindowRecorder
+from responses_api_agents.nooa_agent.windows import ClosedWindow, WindowCutter, WindowRecorder
 
 
 NOOA_TERMINATION_REASON_KEY = "nooa_termination_reason"
@@ -619,6 +619,11 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             cookies=resource_cookies,
             on_window=emit,
             on_turn=save_turn,
+            cutter=WindowCutter(
+                level_weight=self.config.window_level_weight,
+                level_min_turns=self.config.window_level_min_turns,
+                level_max_windows=self.config.window_level_max_windows,
+            ),
         )
         episode.recorder = recorder
         run_result: NOOARunResult | None = None

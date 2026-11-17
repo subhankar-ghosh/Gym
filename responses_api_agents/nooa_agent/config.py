@@ -179,6 +179,12 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     window_rl: bool = False
     # Directory with one JSON file per window-RL episode; None keeps episodes in memory only.
     episode_registry_dir: str | None = None
+    # Window reward = change in file value + window_level_weight * value of the new file
+    # (0: change only). The level part needs window_level_min_turns turns in the window and
+    # is paid for at most window_level_max_windows windows per episode (anti-farming).
+    window_level_weight: float = Field(default=0.0, ge=0)
+    window_level_min_turns: int = Field(default=5, ge=1)
+    window_level_max_windows: int = Field(default=8, ge=0)
 
 
 def load_agent_class(path: str) -> type[Agent]:
