@@ -182,6 +182,12 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
     # Window reward = change in file value + window_level_weight * value of the new file
     # (0: change only). The level part needs window_level_min_turns turns in the window and
     # is paid for at most window_level_max_windows windows per episode (anti-farming).
+    # Carry-over: at the trainer job's last checkpoint (/end_all) a running episode is not ended
+    # but left paused; the next job's server restarts its worker from the saved NOOA snapshot
+    # and relay state, in the same workspace, when the trainer re-polls it. At most
+    # max_carry_overs times per episode; after that /end_all ends it as before (link_end).
+    carry_over_episodes: bool = False
+    max_carry_overs: int = Field(default=3, ge=0)
     window_level_weight: float = Field(default=0.0, ge=0)
     window_level_min_turns: int = Field(default=5, ge=1)
     window_level_max_windows: int = Field(default=8, ge=0)

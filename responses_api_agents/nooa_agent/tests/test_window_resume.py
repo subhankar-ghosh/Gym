@@ -20,7 +20,11 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 
+from nemo_gym.openai_utils import NeMoGymResponse
 from responses_api_agents.nooa_agent.app import NOOA_TERMINATION_REASON_KEY, _Episode
+from responses_api_agents.nooa_agent.runner import NOOARunResult
+from responses_api_agents.nooa_agent.tests.test_app import episode as run_episode
+from responses_api_agents.nooa_agent.tests.test_gym_llm import model_response
 from responses_api_agents.nooa_agent.tests.test_runner import WaitingAgent
 from responses_api_agents.nooa_agent.tests.test_window_rl import SteppedRunner, next_poll, poll, window_agent
 from responses_api_agents.nooa_agent.tests.test_windows import FakeResources, llm_with_windows, rounded, solve
@@ -200,3 +204,73 @@ async def test_unknown_episode_past_window_zero_is_not_restarted() -> None:
         await poll(agent, "lost-episode", after=2)
     assert error.value.status_code == 404
     assert "lost-episode" not in agent.episodes
+
+
+class ResumedRunner:
+    """The next job's worker: call 3 writes "c", then the episode ends."""
+
+    def __init__(self, resources: FakeResources) -> None:
+        self.resources = resources
+        self.requests: list = []
+
+    async def run(self, run_request):
+        self.requests.append(run_request)
+        recorder = run_request.windows
+        await recorder.before_call()
+        recorder.record_call(NeMoGymResponse.model_validate(model_response(response_id="response-3")))
+        self.resources.file = "c"
+        return NOOARunResult(
+            episode=run_episode(),
+            return_value="done",
+            model_cookies=run_request.model_cookies,
+            resource_cookies=run_request.resource_cookies,
+        )
+
+
+@pytest.mark.asyncio
+async def test_carry_over_continues_the_episode_in_the_next_job(tmp_path: Path) -> None:
+    resources = FakeResources({"a": 0.30, "b": 0.55, "c": 0.60})
+    registry = str(tmp_path / "episodes")
+    agent = window_agent("BudgetAgent", resources, {}, episode_registry_dir=registry, carry_over_episodes=True)
+    runner = agent.runner = SteppedRunner(resources)
+    first = await next_poll(agent, "carried", 0, runner)  # window 1 (call 1 wrote "a"); call 2 wrote "b"
+    assert await asyncio.wait_for(agent.end_all(), 5) == {"ended": [], "carried": ["carried"]}
+    saved = agent.registry.load("carried")
+    assert saved["done"] is False and saved["call_ids"] == ["response-1", "response-2"]
+    agent.episodes["carried"].task.cancel()  # the old job's process is gone
+
+    # The next job: a new server on the same registry continues the episode when re-polled.
+    nxt = window_agent("BudgetAgent", resources, {}, episode_registry_dir=registry, carry_over_episodes=True)
+    resumed = nxt.runner = ResumedRunner(resources)
+    second = await asyncio.wait_for(poll(nxt, "carried", 1), 5)
+    third = await asyncio.wait_for(poll(nxt, "carried", 2), 5)
+    windows = [r.model_extra["ng_window"] for r in (first, second, third)]
+    assert [(w["index"], w["call_ids"], w["final"]) for w in windows] == [
+        (1, ["response-1"], False),
+        (2, ["response-2"], False),  # opened in the old job, closed by the file it left
+        (3, ["response-3"], True),
+    ]
+    assert [round(r.reward, 6) for r in (first, second, third)] == [0.25, 0.25, 0.05]
+    assert resumed.requests[0].resource_cookies == saved["resource_cookies"]
+    assert nxt.registry.load("carried")["carry_overs"] == 1
+
+
+@pytest.mark.asyncio
+async def test_carry_over_limit_ends_the_episode_and_off_keeps_the_old_behaviour(tmp_path: Path) -> None:
+    resources = FakeResources({"a": 0.30, "b": 0.55, "c": 0.60})
+    agent = window_agent(
+        "BudgetAgent", resources, {}, episode_registry_dir=str(tmp_path / "e1"), carry_over_episodes=True, max_carry_overs=0
+    )
+    runner = agent.runner = SteppedRunner(resources)
+    await next_poll(agent, "limit", 0, runner)
+    polled = asyncio.create_task(poll(agent, "limit", 1))
+    assert await asyncio.wait_for(agent.end_all(), 5) == {"ended": ["limit"], "carried": []}
+    assert (await asyncio.wait_for(polled, 5)).model_extra[NOOA_TERMINATION_REASON_KEY] == "link_end"
+
+    # Carry-over off: an unfinished registry episode is closed as agent_restarted at startup.
+    registry = str(tmp_path / "e2")
+    old = window_agent("BudgetAgent", resources, {}, episode_registry_dir=registry)
+    old.registry.save({"episode_id": "x", "record": {}, "windows": [], "done": False, "seed": {}, "resource_cookies": {}})
+    window_agent("BudgetAgent", resources, {}, episode_registry_dir=registry)
+    state = old.registry.load("x")
+    assert state["done"] and state["windows"][-1][NOOA_TERMINATION_REASON_KEY] == "agent_restarted"

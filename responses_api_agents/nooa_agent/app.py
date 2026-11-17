@@ -235,7 +235,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
     def model_post_init(self, context: Any) -> None:
         self.registry = EpisodeRegistry(self.config.episode_registry_dir)
         for state in self.registry.load_all():
-            if not state["done"]:
+            if not state["done"] and not self._resumable(state):
                 self._close_interrupted(state)
         if self.config.nooa.execution_mode == "sandboxed":
             self.runner = SandboxedNOOARunner(
@@ -505,11 +505,24 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         """
         live = self._live_recorders()
         await asyncio.gather(*(recorder.suspend() for _, recorder in live))
-        ended = [episode_id for episode_id, recorder in live if recorder.end()]
+        # Carry-over: these stay paused; the trainer saves them as live episodes and the next
+        # job's server continues them (see _episode).
+        carried = [episode_id for episode_id, _ in live if self._resumable(self.episodes[episode_id].state)]
+        ended = [episode_id for episode_id, recorder in live if episode_id not in carried and recorder.end()]
         tasks = [task for episode_id in ended if (task := self.episodes[episode_id].task) is not None]
         if tasks:
             await asyncio.wait(tasks)  # not gather: a dropped request must not cancel the episodes
-        return {"ended": ended}
+        return {"ended": ended, "carried": carried} if self.config.carry_over_episodes else {"ended": ended}
+
+    def _resumable(self, state: dict[str, Any]) -> bool:
+        """Carry-over is on, the episode was seeded (its workspace exists) and has turns left to carry."""
+        return (
+            self.config.carry_over_episodes
+            and not state.get("done")
+            and "seed" in state
+            and "resource_cookies" in state
+            and state.get("carry_overs", 0) < self.config.max_carry_overs
+        )
 
     async def _poll_window(self, request: Request, body: NOOAAgentRunRequest) -> NOOAAgentVerifyResponse:
         """Long-poll: return window ``after + 1`` of the episode, starting the episode if new.
@@ -541,6 +554,14 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             return episode
         if (state := self.registry.load(episode_id)) is not None:
             episode = _Episode(state)
+            if not state["done"]:
+                if self._resumable(state):
+                    # Carried over from the previous trainer job: continue it.
+                    state["carry_overs"] = state.get("carry_overs", 0) + 1
+                    self.registry.save(state)
+                    episode.task = asyncio.create_task(self._run_window_episode(episode, request, body, resume=True))
+                else:
+                    self._close_interrupted(state)
         elif int((body.model_extra or {}).get("after", 0)) > 0:
             # The caller already took windows of this episode, but this server no
             # longer has it (restarted without a registry): it cannot continue.
@@ -568,10 +589,12 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         state["done"] = True
         self.registry.save(state)
 
-    async def _run_window_episode(self, episode: _Episode, request: Request, body: NOOAAgentRunRequest) -> None:
+    async def _run_window_episode(
+        self, episode: _Episode, request: Request, body: NOOAAgentRunRequest, resume: bool = False
+    ) -> None:
         """Run the episode; if this task itself crashes, end it with a masked window so polls never hang."""
         try:
-            await self._window_episode_body(episode, request, body)
+            await self._window_episode_body(episode, request, body, resume)
         except Exception as error:  # noqa: BLE001 -- any bug here would otherwise hang every poller
             LOGGER.exception("window episode %s crashed", episode.state["episode_id"])
             state = episode.state
@@ -590,10 +613,13 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 LOGGER.exception("could not persist crashed episode %s", state["episode_id"])
             episode.notify()
 
-    async def _window_episode_body(self, episode: _Episode, request: Request, body: NOOAAgentRunRequest) -> None:
+    async def _window_episode_body(
+        self, episode: _Episode, request: Request, body: NOOAAgentRunRequest, resume: bool = False
+    ) -> None:
         state = episode.state
         record = state["record"]
-        resource_cookies = dict(request.cookies)
+        # A carried-over episode re-seeds with its saved resources session: same workspace.
+        resource_cookies = dict(state["resource_cookies"]) if resume else dict(request.cookies)
 
         def emit(window: ClosedWindow, extra: dict[str, Any] | None = None) -> None:
             state["windows"].append(self._window_result(record, recorder, window) | (extra or {}))
@@ -605,6 +631,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         def save_seed(seed: dict[str, Any]) -> None:
             # The episode's workspace (NOOA snapshot, submission history) for a later restart.
             state["seed"] = seed
+            state["resource_cookies"] = dict(resource_cookies)  # the session, for a carry-over
             self.registry.save(state)
 
         def save_turn() -> None:
@@ -625,6 +652,15 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 level_max_windows=self.config.window_level_max_windows,
             ),
         )
+        if resume:
+            # The worker restarts from its NOOA snapshot and the relay from its saved chain;
+            # the recorder continues the saved cutter, call ids and window count.
+            for key, value in (state.get("cutter") or {}).items():
+                setattr(recorder.cutter, key, value)
+            recorder.restore(
+                [_placeholder_response().model_copy(update={"id": call_id}) for call_id in state.get("call_ids") or []],
+                closed_windows=len(state["windows"]),
+            )
         episode.recorder = recorder
         run_result: NOOARunResult | None = None
         error: str | None = None

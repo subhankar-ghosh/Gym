@@ -499,7 +499,9 @@ class SandboxBenchAgent(PackagedBenchAgent, truncation=TOOL_OUTPUT_TRUNCATION):
         if self._split_restored:
             self.context["resume_notice"] = (
                 "This MLE task resumed from its durable NOOA checkpoint. Prior "
-                "event history and task files are available; continue the existing work."
+                "event history and task files are available; continue the existing work. "
+                "The restart cleared in-memory state: Python variables, loaded models and "
+                "background processes are gone, so reload what you need from files."
             )
         remaining_iterations = max(0, configured_iterations - int(self._durable_turns_completed))
         config = self._codeact_strategy.config

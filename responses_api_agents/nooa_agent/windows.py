@@ -266,6 +266,13 @@ class WindowRecorder:
         self._seeded = False
         self.ended = False  # end() stopped the episode
 
+    def restore(self, responses: list[NeMoGymResponse], closed_windows: int) -> None:
+        """Continue a carried-over episode: its earlier calls (stand-ins with their ids) and the
+        number of windows it already emitted. The cutter is restored by the caller."""
+        self.responses = list(responses)
+        self.windows = [None] * closed_windows  # only counted: the next window's index
+        self._seeded = True
+
     def add_settle_hook(self, hook: Callable[[bool], None]) -> None:
         """Run as ``hook(final)`` at the start of ``close()`` (True).
 
