@@ -504,12 +504,14 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         next server ends it with a masked ``agent_restarted`` window.
         """
         live = self._live_recorders()
+        # Keep the episodes: one whose last window is taken during the pause leaves self.episodes.
+        episodes = {episode_id: self.episodes[episode_id] for episode_id, _ in live}
         await asyncio.gather(*(recorder.suspend() for _, recorder in live))
         # Carry-over: these stay paused; the trainer saves them as live episodes and the next
         # job's server continues them (see _episode).
-        carried = [episode_id for episode_id, _ in live if self._resumable(self.episodes[episode_id].state)]
+        carried = [episode_id for episode_id, _ in live if self._resumable(episodes[episode_id].state)]
         ended = [episode_id for episode_id, recorder in live if episode_id not in carried and recorder.end()]
-        tasks = [task for episode_id in ended if (task := self.episodes[episode_id].task) is not None]
+        tasks = [task for episode_id in ended if (task := episodes[episode_id].task) is not None]
         if tasks:
             await asyncio.wait(tasks)  # not gather: a dropped request must not cancel the episodes
         return {"ended": ended, "carried": carried} if self.config.carry_over_episodes else {"ended": ended}

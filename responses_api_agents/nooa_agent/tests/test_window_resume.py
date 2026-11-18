@@ -274,3 +274,25 @@ async def test_carry_over_limit_ends_the_episode_and_off_keeps_the_old_behaviour
     window_agent("BudgetAgent", resources, {}, episode_registry_dir=registry)
     state = old.registry.load("x")
     assert state["done"] and state["windows"][-1][NOOA_TERMINATION_REASON_KEY] == "agent_restarted"
+
+
+@pytest.mark.asyncio
+async def test_end_all_survives_an_episode_finishing_while_it_pauses() -> None:
+    """An episode whose last window is taken during the pause leaves ``agent.episodes``."""
+    agent = window_agent("BudgetAgent", FakeResources({"a": 0.5}), {}, carry_over_episodes=True)
+
+    class Recorder:
+        def __init__(self, episode_id: str, finishes: bool) -> None:
+            self.episode_id, self.finishes = episode_id, finishes
+
+        async def suspend(self) -> None:
+            if self.finishes:
+                agent.episodes.pop(self.episode_id).state["done"] = True
+
+        def end(self) -> bool:
+            return False
+
+    seeded = {"done": False, "seed": {}, "resource_cookies": {}}
+    agent.episodes["gone"] = _Episode(dict(seeded), recorder=Recorder("gone", True))
+    agent.episodes["run"] = _Episode(dict(seeded), recorder=Recorder("run", False))
+    assert await asyncio.wait_for(agent.end_all(), 5) == {"ended": [], "carried": ["run"]}
