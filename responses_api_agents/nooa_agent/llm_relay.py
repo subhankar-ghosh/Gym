@@ -178,26 +178,32 @@ class LLMRelay:
         self.denied_calls = 0
         self.forged_calls = 0
         self._replies: dict[str, Any] = {}  # relay reply id -> GymResponsesLLM's LLMResponse
+        self._reply_json: dict[str, Any] = {}  # relay reply id -> raw_response as JSON, dumped once
+        self._save_lock = asyncio.Lock()  # saves reach the file in call order
         self._runner: web.AppRunner | None = None
         self.terminal = asyncio.Event()
         self.terminal_error: BaseException | None = None
         self.unmatched_assistant_turns = 0
 
-    def _save(self) -> None:
-        replies = {
-            reply_id: response.raw_response.model_dump(mode="json")
-            for reply_id, response in self._replies.items()
-            if isinstance(response.raw_response, NeMoGymResponse)
-        }
+    async def _save(self) -> None:
+        """Save the state after a call. One agent process serves hundreds of episodes and the file
+        grows with the episode (MBs), so only the snapshot runs on the event loop: json.dumps (the
+        C encoder; json.dump is the pure-Python one) of cached reply JSON. The file write runs in a
+        thread."""
         state = {
             "used": self._state.used,
             "llm": self._llm.resume_state(),
-            "replies": replies,
+            "replies": self._reply_json,
             "fingerprints": self._fingerprints,
         }
+        text = json.dumps(state)
+        async with self._save_lock:
+            await asyncio.to_thread(self._write, text)
+
+    def _write(self, text: str) -> None:
         tmp = f"{self._state_path}.tmp"
         with open(tmp, "w") as stream:
-            json.dump(state, stream)
+            stream.write(text)
         os.replace(tmp, self._state_path)
 
     def _load(self) -> None:
@@ -212,6 +218,7 @@ class LLMRelay:
             )
             for reply_id, raw in state["replies"].items()
         }
+        self._reply_json = dict(state["replies"])
         self._fingerprints = dict(state["fingerprints"])
         self.resumed = True
 
@@ -312,6 +319,8 @@ class LLMRelay:
         reply_id = uuid4().hex
         self._replies[reply_id] = response
         raw = response.raw_response
+        if isinstance(raw, NeMoGymResponse):
+            self._reply_json[reply_id] = raw.model_dump(mode="json")
         content = response.content
         if isinstance(content, BaseModel):
             content = content.model_dump_json()
@@ -341,7 +350,7 @@ class LLMRelay:
         self._fingerprints[_fingerprint(echo)] = reply_id
         if self._state_path is not None:
             try:
-                self._save()
+                await self._save()
             except OSError as error:
                 # The call happened; failing it would make NOOA repeat it. A resume would then
                 # start a fragment root, which the gap explains.
