@@ -25,6 +25,7 @@ NOOA_WORKING_DIR (and NOOA_TASK_ROOT, NOOA_RUNS_ROOT for the GPU queue).
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
 import http.client
 import json
@@ -74,6 +75,11 @@ if OSB_SOCKET:
 # time, counted from its start on the GPU; --max-gpu-queue-secs: how long it may wait for one.
 # The Gym runner sets the cell timeout from these.
 MAX_SHELL_SECS: float | None = None
+# Alerts in the per-turn budget block (same as the eval harness, code-a10).
+CONTEXT_WINDOW: int | None = None
+CONTEXT_USED = {"tokens": 0}  # prompt + reply tokens of the latest model call
+CONTEXT_WARN_FRACTION = 0.85
+NO_OWN_FILE_ALERT_SECS = 1200
 MAX_GPU_SECS: float | None = None
 MAX_GPU_QUEUE_SECS: float = 0.0
 # --early-finish-refusals: see install_finish_guard (0: off).
@@ -264,6 +270,7 @@ class RelayLLM(UnifiedLLM):
             reasoning=body.get("reasoning"),
             usage=body.get("usage"),
         )
+        CONTEXT_USED["tokens"] = int((body.get("usage") or {}).get("total_tokens") or 0)
         # NOOA echoes the reply as content (None with tool calls), reasoning and tool calls.
         echo = {
             "content": "" if tool_calls else content,
@@ -543,6 +550,8 @@ class SandboxBenchAgent(PackagedBenchAgent, truncation=TOOL_OUTPUT_TRUNCATION):
             folder = logs_dir / "submission_history"
             folder.mkdir(exist_ok=True)
             shutil.copy2(path, folder / f"turn-{turn:03d}-{digest[:8]}.csv")
+            if not resume:
+                self._overwrite_warning = compare_with_previous(folder)
         record = {"turn": turn, "sha256": digest, "time": time.time()}
         if resume:
             record["resume"] = True
@@ -604,7 +613,27 @@ class SandboxBenchAgent(PackagedBenchAgent, truncation=TOOL_OUTPUT_TRUNCATION):
             f"{self._durable_turns_completed} completed across allocations.\n"
             "Use the remaining active budget for validation-backed improvements "
             "and preserve enough time to finalize the incumbent."
-        )
+        ) + self._alerts(float(state["active_seconds"]))
+
+    def _alerts(self, active_seconds: float) -> str:
+        alerts = []
+        if active_seconds >= NO_OWN_FILE_ALERT_SECS and own_submission_versions() == 0:
+            alerts.append(
+                f"- You have no submission of your own after {int(active_seconds // 60)} minutes. "
+                "Write a simple baseline to submission/submission.csv now and check it; improve after."
+            )
+        used = CONTEXT_USED["tokens"]
+        if CONTEXT_WINDOW and used >= CONTEXT_WARN_FRACTION * CONTEXT_WINDOW:
+            alerts.append(
+                f"- Context is {100 * used // CONTEXT_WINDOW}% full; the task ends when it is full. "
+                "Make sure code/solution.py and your best submission.csv are written and checked now. "
+                "Keep code and outputs short."
+            )
+        warning = getattr(self, "_overwrite_warning", None)
+        if warning:
+            alerts.append(warning)
+            self._overwrite_warning = None
+        return ("\nALERTS\n" + "\n".join(alerts)) if alerts else ""
 
     async def _run_evaluation(self, task_input: dict) -> dict:
         if self._durable_turns_completed >= self._configured_total_iterations:
@@ -767,6 +796,53 @@ FINISH_MIN_REMAINING_SECS = 1800
 FINISH_MIN_REMAINING_TURNS = 30
 
 
+def _read_table(path: Path, limit: int = 200_000) -> tuple[list[str], list[list[str]]]:
+    with path.open(newline="", encoding="utf-8", errors="replace") as stream:
+        rows = csv.reader(stream)
+        header = next(rows, [])
+        return header, [row for _, row in zip(range(limit), rows)]
+
+
+def compare_with_previous(folder: Path) -> str | None:
+    """A warning when the newest own version disagrees strongly with the previous own version."""
+    try:
+        versions = sorted(v for v in folder.glob("turn-*.csv") if not v.name.startswith("turn-000-"))
+        if len(versions) < 2:
+            return None
+        old_header, old = _read_table(versions[-2])
+        new_header, new = _read_table(versions[-1])
+        if old_header != new_header or len(old) != len(new) or not new:
+            return None
+        if [r[0] for r in old[:1000]] != [r[0] for r in new[:1000]]:
+            return None
+        worst = None
+        for j, name in enumerate(new_header[1:], start=1):
+            a = [r[j] if j < len(r) else "" for r in old]
+            b = [r[j] if j < len(r) else "" for r in new]
+            try:
+                x, y = list(map(float, a)), list(map(float, b))
+                mx, my = sum(x) / len(x), sum(y) / len(y)
+                sxy = sum((u - mx) * (v - my) for u, v in zip(x, y))
+                sxx = sum((u - mx) ** 2 for u in x)
+                syy = sum((v - my) ** 2 for v in y)
+                if sxx == 0 or syy == 0:
+                    continue
+                score, kind = sxy / (sxx * syy) ** 0.5, "correlation"
+            except ValueError:
+                score, kind = sum(u == v for u, v in zip(a, b)) / len(a), "agreement"
+            if worst is None or score < worst[0]:
+                worst = (score, kind, name)
+        if worst is None or worst[0] >= 0.8:
+            return None
+        return (
+            f"- The new submission.csv ({versions[-1].name}) differs strongly from your previous "
+            f"version {versions[-2].name} (column {worst[2]!r}: {worst[1]} {worst[0]:.2f}). If you did "
+            "not expect that, check the script that wrote it on your validation split before keeping it."
+        )
+    except Exception:
+        return None
+
+
 def own_submission_versions() -> int:
     path = logs_dir / "submission_history.jsonl"
     if not path.is_file():
@@ -881,7 +957,7 @@ async def run_with_shutdown(args: object) -> dict[str, object]:
 
 
 def main() -> None:
-    global MAX_SHELL_SECS, MAX_GPU_SECS, MAX_GPU_QUEUE_SECS, EARLY_FINISH_REFUSALS
+    global MAX_SHELL_SECS, MAX_GPU_SECS, MAX_GPU_QUEUE_SECS, EARLY_FINISH_REFUSALS, CONTEXT_WINDOW
     # Worker-only options come before "--"; the rest are nooa_bench.mlebench_adapter options.
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
@@ -889,6 +965,7 @@ def main() -> None:
     preflight_args = json.loads(own[own.index("--preflight-args") + 1]) if "--preflight-args" in own else None
     relay_timeout = float(own[own.index("--relay-timeout") + 1]) if "--relay-timeout" in own else 7200.0
     context_window = int(own[own.index("--context-window") + 1]) if "--context-window" in own else None
+    CONTEXT_WINDOW = context_window
     if "--early-finish-refusals" in own:
         EARLY_FINISH_REFUSALS = int(own[own.index("--early-finish-refusals") + 1])
         install_finish_guard(EARLY_FINISH_REFUSALS)

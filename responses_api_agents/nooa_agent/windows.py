@@ -18,7 +18,9 @@ A window is the policy calls between two changes of the submission file. Its rew
 the change in file value, so an episode's rewards add up to value(final file) - value(file at
 the start), the start being the file before the first policy call (NOOA's copy of the sample
 submission, or no file: NO_CREDIT). With a level weight (WindowCutter(level_weight=...)),
-a window that ran long enough also earns level_weight * value of its new file.
+a window that ran long enough also earns level_weight * value of its new file, but only if that
+file beats the episode's best file so far: replacing a good file with a worse one earns no level
+bonus (a negative value still adds its penalty).
 
 The final tail (the calls after the last file change) is masked, not trained, when an earlier
 window closed on a file change: it changed nothing, so it has no reward of its own. An episode
@@ -96,6 +98,7 @@ class WindowCutter:
         self.level_min_turns = level_min_turns
         self.level_max_windows = level_max_windows
         self.levels_paid = 0
+        self.best = NO_CREDIT  # value of the episode's best file so far (the start file included)
         self.file_hash: str | None = None  # None means no file
         # What a window change is measured on: the grader's prediction key, else the file hash.
         self.file_key: str | None = None
@@ -128,6 +131,8 @@ class WindowCutter:
             graded = grade()
             self.value = file_value(graded)
             self.file_key = graded.content or file_hash
+            if self.value is not None:
+                self.best = max(self.best, self.value)
 
     def _close(self, last_turn: int, value: float | None, reward: float | None, grade: Grade | None = None) -> Window:
         if self.cheat_attempt:
@@ -161,8 +166,14 @@ class WindowCutter:
             and turn - self.first_turn + 1 >= self.level_min_turns
             and self.levels_paid < self.level_max_windows
         ):
-            reward += self.level_weight * value
-            self.levels_paid += 1
+            # A carried-over cutter saved before `best` existed: the current file is a lower bound.
+            best = max(self.best, self.value)
+            level = self.level_weight * value
+            if value > best or level < 0:
+                reward += level
+                self.levels_paid += 1
+        if value is not None:
+            self.best = max(self.best, value)
         self.file_hash = file_hash
         return self._close(turn, value, reward, graded)
 

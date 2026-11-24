@@ -105,6 +105,20 @@ def test_level_bonus_pays_long_enough_windows_up_to_a_cap() -> None:
     assert rounded(run(turns, WindowCutter(level_weight=0.0))) == [0.25, 0.25, -0.5, 0.55, None]
 
 
+def test_level_bonus_only_for_a_new_best_file() -> None:
+    turns = [(None, None)] * 5 + [("a", credit(0.85))]  # value 0.60: new best, bonus
+    turns += [("a", None)] * 5 + [("b", credit(0.65))]  # value 0.40: worse than the best, no bonus
+    turns += [("b", None)] * 5 + [("c", credit(0.85))]  # back to 0.60: not above the best, no bonus
+    turns += [("c", None)] * 5 + [("d", credit(0.95))]  # value 0.70: new best, bonus
+    turns += [("d", None)] * 2
+    assert rounded(run(turns, WindowCutter(level_weight=1.0))) == [1.4, -0.2, 0.2, 0.8, None]
+    # A carried-over cutter without `best` (saved before it existed) still pays no bonus for a worse file.
+    cutter = WindowCutter(level_weight=1.0)
+    cutter.after_turn(5, "a", lambda: credit(0.85))
+    cutter.best = NO_CREDIT  # what a restore leaves when the saved state has no `best`
+    assert round(cutter.after_turn(11, "b", lambda: credit(0.65)).reward, 6) == -0.2
+
+
 def test_no_file_and_deleted_file() -> None:
     assert [(w.first_turn, w.last_turn, w.reward) for w in run([(None, None)] * 5)] == [(0, 4, 0.0)]
     assert rounded(run([("a", credit(0.4)), (None, None)])) == [0.35, -0.35]
