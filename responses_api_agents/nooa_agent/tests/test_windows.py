@@ -14,6 +14,7 @@
 # limitations under the License.
 """Window cutting (ported reference cases) and the per-call window hook in GymResponsesLLM."""
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -117,6 +118,17 @@ def test_level_bonus_only_for_a_new_best_file() -> None:
     cutter.after_turn(5, "a", lambda: credit(0.85))
     cutter.best = NO_CREDIT  # what a restore leaves when the saved state has no `best`
     assert round(cutter.after_turn(11, "b", lambda: credit(0.65)).reward, 6) == -0.2
+
+
+@pytest.mark.asyncio
+async def test_resume_after_the_episode_timeout_finished() -> None:
+    """resume_all after a save: an episode that finished during the pause must not raise."""
+    recorder = WindowRecorder(server_client=MagicMock(), resources_server_name="r", cookies={})
+    async with asyncio.timeout(3600) as timeout:
+        recorder.episode_timeout = timeout
+    await recorder.suspend()
+    await recorder.resume()  # was: RuntimeError('Cannot change state of finished Timeout')
+    assert not recorder.suspended
 
 
 def test_no_file_and_deleted_file() -> None:

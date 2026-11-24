@@ -348,7 +348,10 @@ class WindowRecorder:
             return
         paused, self._suspended_at = time.monotonic() - self._suspended_at, None
         if self.episode_timeout is not None and (when := self.episode_timeout.when()) is not None:
-            self.episode_timeout.reschedule(when + paused)
+            try:
+                self.episode_timeout.reschedule(when + paused)
+            except RuntimeError:  # the episode's timeout block already exited (it finished during the pause)
+                pass
         self._resumed.set()
 
     def end(self) -> bool:
