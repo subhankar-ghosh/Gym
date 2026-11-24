@@ -296,3 +296,22 @@ async def test_end_all_survives_an_episode_finishing_while_it_pauses() -> None:
     agent.episodes["gone"] = _Episode(dict(seeded), recorder=Recorder("gone", True))
     agent.episodes["run"] = _Episode(dict(seeded), recorder=Recorder("run", False))
     assert await asyncio.wait_for(agent.end_all(), 5) == {"ended": [], "carried": ["run"]}
+
+
+@pytest.mark.asyncio
+async def test_carry_over_reads_no_registry_entry_at_startup(tmp_path: Path) -> None:
+    """With carry-over the registry (100+ GB of finished episodes) is not scanned at startup;
+    an unfinished episode that cannot be carried is closed when the trainer polls it."""
+    resources = FakeResources({"a": 0.5})
+    registry = tmp_path / "e"
+    old = window_agent("BudgetAgent", resources, {}, episode_registry_dir=str(registry))
+    old.registry.save({"episode_id": "x", "record": {}, "windows": [], "done": False, "seed": {}, "resource_cookies": {}})
+    (registry / "corrupt.json").write_text("{not json")  # would raise if startup read it
+    agent = window_agent(
+        "BudgetAgent", resources, {}, episode_registry_dir=str(registry), carry_over_episodes=True, max_carry_overs=0
+    )
+    assert not agent.registry.load("x")["done"]
+    with pytest.raises(HTTPException):  # closed with a masked end window, nothing after window 1
+        await asyncio.wait_for(poll(agent, "x", 1), 5)
+    state = agent.registry.load("x")
+    assert state["done"] and state["windows"][-1][NOOA_TERMINATION_REASON_KEY] == "agent_restarted"

@@ -43,6 +43,9 @@ HOSTS = [("kaggle.com", 443), ("www.kaggle.com", 443), ("pypi.org", 443), ("gith
 RAW_IPS = [("1.1.1.1", 443), ("8.8.8.8", 53)]
 
 
+REQUIRE_URL_PATIENCE_SECS = 120
+
+
 def dns_answers(server: str, name: str, timeout: float) -> int:
     """Answer count for an A query over TCP/53 (0 = resolution blocked or no reply)."""
     query = struct.pack(">HHHHHH", 0x5A5A, 0x0100, 1, 0, 0, 0) + b"".join(
@@ -164,10 +167,18 @@ def main() -> int:
     args = parser.parse_args()
     findings = [] if args.no_network else network_findings()
     for url in args.require_url:
-        try:
-            urllib.request.urlopen(url, timeout=10)
-        except OSError as exc:
-            findings.append(f"required url unreachable: {url} ({exc})")
+        # Retried: the model relay is served by the Gym agent's event loop, which can be busy
+        # for a while when hundreds of episodes start at once (a link restart).
+        deadline = time.monotonic() + REQUIRE_URL_PATIENCE_SECS
+        while True:
+            try:
+                urllib.request.urlopen(url, timeout=10)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    findings.append(f"required url unreachable: {url} ({exc})")
+                    break
+                time.sleep(5)
     findings += env_findings(dict(item.split("=", 1) for item in args.allow_env))
     findings += deny_findings(args.deny_path)
     if args.own_run_root:

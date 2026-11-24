@@ -41,6 +41,7 @@ import json
 import os
 import secrets
 import signal
+import subprocess
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -80,6 +81,37 @@ def cell_timeout(config: NOOASandboxConfig) -> float:
         config.max_gpu_queue_secs + config.max_gpu_secs + GPU_CLIENT_GRACE_SECS if config.max_gpu_secs else 0.0,
     )
     return longest + CELL_GRACE_SECS
+
+
+class WorkerProcess:
+    """A worker started with ``subprocess.Popen`` (vfork: about 1 ms at any server size).
+
+    The event loop's own subprocess support forks under uvloop, which copies the server's page
+    tables: about 25 ms per GB of server memory, with the event loop blocked, for every episode.
+    Exit is watched with a pidfd, so no thread waits per worker.
+    """
+
+    def __init__(self, popen: subprocess.Popen) -> None:
+        self._popen = popen
+        self.pid = popen.pid
+        self.stdin = popen.stdin
+        loop = asyncio.get_running_loop()
+        self._exited = loop.create_future()
+        self._pidfd = os.pidfd_open(popen.pid)
+        loop.add_reader(self._pidfd, self._reap, loop)
+
+    def _reap(self, loop: asyncio.AbstractEventLoop) -> None:
+        loop.remove_reader(self._pidfd)
+        os.close(self._pidfd)
+        self._popen.wait()
+        self._exited.set_result(self._popen.returncode)
+
+    @property
+    def returncode(self) -> int | None:
+        return self._popen.returncode
+
+    async def wait(self) -> int:
+        return await asyncio.shield(self._exited)
 
 
 class SandboxInfraError(ConnectionError):
@@ -254,7 +286,7 @@ class SandboxedNOOARunner:
             before_call=None if monitor is None else monitor.poll,
         )
 
-        process: asyncio.subprocess.Process | None = None
+        process: WorkerProcess | None = None
         failure: BaseException | None = None
         cpu_slot: CpuSlot | None = None
         poller: asyncio.Task | None = None
@@ -267,22 +299,28 @@ class SandboxedNOOARunner:
             if pinning is not None:
                 cpu_slot = acquire_cpu_slot(pinning)
             with (workspace / "logs" / "worker.log").open("ab") as log:
-                process = await asyncio.create_subprocess_exec(
-                    *self.command(request.seed),
-                    env=self.environment(request.seed, relay.socket_path, cpu_slot and cpu_slot.cpu_list),
-                    cwd=workspace,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=log,
-                    stderr=asyncio.subprocess.STDOUT,
-                    start_new_session=True,
+                process = WorkerProcess(
+                    subprocess.Popen(
+                        self.command(request.seed),
+                        env=self.environment(request.seed, relay.socket_path, cpu_slot and cpu_slot.cpu_list),
+                        cwd=workspace,
+                        stdin=subprocess.PIPE,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
                 )
             # The token's only copy outside this process; the worker reads it, then closes stdin.
+            # A few bytes into an empty pipe: the write does not block.
             try:
                 process.stdin.write(f"{token}\n".encode())
-                await process.stdin.drain()
+                process.stdin.flush()
             except ConnectionError:
                 pass  # the worker already exited; handled below like any early exit
-            process.stdin.close()
+            try:
+                process.stdin.close()
+            except ConnectionError:
+                pass
             exited = asyncio.ensure_future(process.wait())
             ended = asyncio.ensure_future(relay.terminal.wait())
             waiters = {exited, ended}
@@ -373,7 +411,7 @@ class SandboxedNOOARunner:
             raise NOOARunFailure(relay.terminal_error, result) from relay.terminal_error
         return result
 
-    async def _stop(self, process: asyncio.subprocess.Process) -> None:
+    async def _stop(self, process: WorkerProcess) -> None:
         """TERM the worker's process group (the worker checkpoints), then KILL after a grace period."""
         if process.returncode is not None:
             return

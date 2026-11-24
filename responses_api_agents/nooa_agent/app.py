@@ -234,9 +234,13 @@ class NOOAAgent(SimpleResponsesAPIAgent):
 
     def model_post_init(self, context: Any) -> None:
         self.registry = EpisodeRegistry(self.config.episode_registry_dir)
-        for state in self.registry.load_all():
-            if not state["done"] and not self._resumable(state):
-                self._close_interrupted(state)
+        # With carry-over, an unfinished episode is resumed or closed when the trainer polls it
+        # (_episode), so nothing is read at startup: the registry holds every finished episode
+        # too (100+ GB), and reading it took ~10 min before the server listened.
+        if not self.config.carry_over_episodes:
+            for state in self.registry.iter_all():
+                if not state["done"]:
+                    self._close_interrupted(state)
         if self.config.nooa.execution_mode == "sandboxed":
             self.runner = SandboxedNOOARunner(
                 sandbox=self.config.nooa.sandbox,

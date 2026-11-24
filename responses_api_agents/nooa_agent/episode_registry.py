@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 from urllib.parse import quote
 
@@ -52,7 +53,9 @@ class EpisodeRegistry:
             return None
         return json.loads(path.read_text())
 
-    def load_all(self) -> list[dict[str, Any]]:
+    def iter_all(self) -> Iterator[dict[str, Any]]:
+        """Every entry, one at a time (all of them at once can be 100+ GB)."""
         if self._directory is None:
-            return []
-        return [json.loads(path.read_text()) for path in sorted(self._directory.glob("*.json"))]
+            return
+        for path in sorted(self._directory.glob("*.json")):
+            yield json.loads(path.read_text())
