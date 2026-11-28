@@ -136,7 +136,7 @@ case "${NOOA_ISOLATE_STAGE:-}" in
       exit 125
     }
     # --map-root-user maps namespace-local root to the calling cluster UID, so
-    # durable output files remain owned by the cluster account. Draco's
+    # durable output files remain owned by the cluster account. The cluster's
     # Pyxis/Enroot setup rejects a nested /proc mount; the inherited procfs can
     # still list outer processes (Landlock denies their /proc/<pid>/root etc.).
     # --kill-child tears down PID 1 and every descendant on termination.

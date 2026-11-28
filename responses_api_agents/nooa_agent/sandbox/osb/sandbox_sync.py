@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Incremental file sync between a task's Lustre run directory and its sandbox.
+"""Incremental file sync between a task's shared-filesystem run directory and its sandbox.
 
 Both sides use the same absolute task-root path. A single manifest records the
 state (type, size, whole-second mtime or link target) both sides last agreed
